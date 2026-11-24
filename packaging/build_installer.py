@@ -317,7 +317,28 @@ def ensure_icon(regen: bool) -> None:
         if icon.is_file():
             print(f"  复用现有图标：{icon}")
         else:
-            print("  警告：没有 icon.ico，用 electron-builder 默认图标")
+            # 没有图标就**自动生成**，不再只警告。
+            #
+            # 2026-11-24 CI 实测：这里只警告就返回，但 electron-builder.json
+            # 里 installerIcon / uninstallerIcon 都是硬指向 build/icon.ico，
+            # 结果 electron-builder 阶段直接报
+            #   ⨯ cannot find specified resource "build/icon.ico"
+            # 而 CI 上 shell/build/ 是不存在的（.gitignore 的 build/ 规则把它排除了）。
+            # 所以这里必须真生成，否则标准环境永远打不出包。
+            print("  没有 icon.ico，尝试生成")
+            _host = shutil.which("python") or sys.executable
+            _has_pil = subprocess.call(
+                [_host, "-c", "import PIL"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+            if _has_pil and run([ _host, str(PKG / "make_icon.py"), "--no-preview"]) == 0 \
+                    and icon.is_file():
+                print(f"  已生成图标：{icon}")
+            else:
+                # 真生成不出来才退回默认图标 —— 但要把 electron-builder 那边的
+                # 硬引用去掉，否则它仍然会报 cannot find resource。
+                print("  警告：无法生成 icon.ico（宿主 Python 缺 Pillow）")
+                print("  将用 electron-builder 默认图标（需 electron-builder.json 里不写死路径）")
+                os.environ["SIXCODER_NO_ICON"] = "1"
         return
     host = shutil.which("python") or sys.executable
     if subprocess.call([host, "-c", "import PIL"], stdout=subprocess.DEVNULL,

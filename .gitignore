@@ -3,7 +3,18 @@ node_modules/
 
 # 构建产物
 dist/
-build/
+
+# 构建产物目录（注意：不要写成全局 build/ —— shell/build/ 是打包资源，见下）
+/build/
+
+# shell/build/ 是打包**资源**，不是产物：
+#   installer.nsh  NSIS 自定义脚本，只能手工维护，electron-builder.json 硬引用
+#   icon.ico       图标（make_icon.py 可生成）
+#   terms.rtf      许可协议（make_terms.py 每次构建重生成）
+# 缺 installer.nsh 会让 CI 打不出包（2026-11-24 实测 cannot find resource）。
+!/shell/build/
+/web/build/
+/prototype/web/build/
 target/
 release/
 
@@ -173,3 +184,6 @@ projects/*
 # 打包脚本的字节码（每次运行都生成）
 /packaging/__pycache__/
 /packaging/assets/icon-preview.png
+/shell/build/*.rtf
+/shell/build/*.txt
+/shell/build/*.png
