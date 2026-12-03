@@ -569,6 +569,528 @@ def _night_budget_stop(ws: Path, task_id: str, *, emit=None) -> str:
     return _why
 
 
+def _night_dispatch_orders(*, _a2=None,
+               _all_done=None,
+               _arts_all=None,
+               _batches=None,
+               _bf_pass=None,
+               _bf_tot=None,
+               _bf_why=None,
+               _bfile=None,
+               _bidx=None,
+               _c=None,
+               _contract_work=None,
+               _cst=None,
+               _cur=None,
+               _eng_res=None,
+               _eng_specs=None,
+               _eng_text=None,
+               _eng_why=None,
+               _m=None,
+               _miss_arts=None,
+               _names=None,
+               _oh=None,
+               _order=None,
+               _proj_bt=None,
+               _red_left=None,
+               _red_n=None,
+               _stb=None,
+               _wired=None,
+               _wrote=None,
+               a=None,
+               biz_flow=None,
+               c=None,
+               cap_cov=None,
+               cap_detail=None,
+               cap_recent=None,
+               cap_red=None,
+               capped=None,
+               dec_used=None,
+               m=None,
+               reason=None,
+               state=None,
+               stats=None,
+               strategy_i=None,
+               verified=None,
+               worker_model=None,
+               write_used=None,
+               x=None) -> dict:
+    """（2026-12-03，I3 拆分）从 _night_run_rounds 搬出的整块。
+
+    状态进出显式：需要的外部状态从参数进来，改动过的从返回值交回。
+    块内属于宿主循环的 break/continue 已改写为"交回状态"，
+    块内的提前 return 改为交回 early（调用方收到就收工）。**行为逐字不变**。
+    """
+
+    def _state() -> dict:
+        """交回本块改过的状态（键名即变量名）。"""
+        return {
+        "remote_code_used": remote_code_used,
+        "strat": strat,
+        }
+
+    def _stop(res) -> dict:
+        """提前收工：交回结果与当前状态。"""
+        _s = _state()
+        _s["early"] = res
+        return _s
+
+    # 块内新建、之后才被读到的变量：先给 None，某条路径没赋值时交回 None
+    remote_code_used = strat = None
+    if use_remote and _remote_available() and pol.code_author in ("remote", "ladder"):
+        _cst = _code_start_tier(pol, steps)
+        if emit:
+            emit("code_tier", {"mode": getattr(pol, "effort_mode", "ladder"),
+                               "start": _cst, "of": len(steps),
+                               "model": (steps[_cst].get("profile_id") if steps else "?"),
+                               "why": ("单模型：思考强度由系统按需求/难度自动选"
+                                       if getattr(pol, "effort_mode", "") == "auto"
+                                       else "从最低强度起，逐档升")})
+        stats = _author_round(ws, contracts, state, effective_plan, steps,
+                              tier_of, tier_fail, escalate_after, task_id,
+                              emit=emit, local_model=worker_model,
+                              budget_left=None,
+                              dec_used=dec_used, write_used=write_used,
+                              write_per_tier=write_per_tier,
+                              requirement=requirement, start_tier=_cst,
+                              effort_mode=str(getattr(pol, "effort_mode", "ladder")),
+                              cap_red=cap_red, cap_detail=cap_detail,
+                              cap_endpoints=cap_endpoints,
+                              cap_recent=cap_recent, cap_round=rnd,
+                              # 上一轮的业务流结果（第一次是 None）：
+                              # 业务流没过 → 这一轮优先补它缺的角色模块（§20.4 落点 6）
+                              biz_flow=biz_flow)
+        cap_recent = {str(m.get("path") or "") for m in (stats.get("modules") or [])}
+        remote_code_used += sum(1 for m in stats["modules"] if m.get("ok"))
+        if stats.get("isolate_degraded"):
+            iso_degraded.extend(stats["isolate_degraded"])
+        # 2026-11-09：远端**配置问题**（401/402/403）→ 立刻终止整夜。
+        # 理由：换 key / 充值 / 改端点才能解决，重试与继续跑都没有意义，
+        # 而继续跑只会被记成"模型不会写"或"检测到振荡"，把一个配置问题
+        # 变成一场 puzzling 的失败。这里 break 就在 `for rnd` 里，语义正确。
+        if stats.get("remote_fatal"):
+            reason = f"**远端配置问题，已立即收工**：{stats['remote_fatal']}"
+            need_human = reason   # 换 key/充值才能解决，重试没有意义
+            return _stop(_state())
+        if stats.get("system_issues"):
+            try:
+                from . import author as _a2
+                _a2.save_issues(ws, stats["system_issues"])
+            except Exception:            # noqa: BLE001
+                pass
+        if emit and stats["modules"]:
+            emit("author_round", {"round": rnd,
+                                  "modules": [(m["path"], m["ok"], m["tier"])
+                                              for m in stats["modules"]],
+                                  "issues": len(stats.get("system_issues") or [])})
+        # ---- 接线（写码后立刻把新路由挂上）----
+        # 2026-11-10：造物模式以前**从不接线** —— 远端把处理函数写对了、
+        # 契约判据全过，但路由没挂到 app 上 → 端到端 404 → 交付物不能用。
+        # 实测 `web_routes.json` 停在 2026-11-09 16:34，之后 4 轮甲方夜班
+        # 写出的新模块路由**一个都没接上**。接线是纯机械动作（零 token）。
+        if bp is not None and bp.caps:
+            try:
+                from . import openhouse as _oh
+                _wired = _oh.wire(ws, bp, emit=emit, route_funcs=_route_funcs)
+                if _wired:
+                    cap_done.clear()          # 路由变了 → 能力要重测
+            except Exception as exc:         # noqa: BLE001
+                if emit:
+                    emit("notice", {"message": f"接线跳过：{type(exc).__name__}"})
+        # 没有可写的模块了 → 收工（实测：8/8 之后还空转了 3 轮 architect，
+        # 每轮都是"没有可执行的工作单"，纯白花）
+        # ===== 第3项：批间闭环 =====
+        # 当前批全部满分 → 冻结写盘 → 批次指针 +1（落盘，重启可续跑）
+        try:
+            from . import project as _proj_bt
+            _order = _proj_bt.order_modules(contracts)
+            _batches = _proj_bt.batch_plan(_order, 4)
+            _bfile = ws / ".sixcoder" / "batches.json"
+            _bidx = 0
+            if _bfile.exists():
+                try:
+                    _bidx = int(json.loads(_bfile.read_text(encoding="utf-8")
+                                           ).get("index") or 0)
+                except Exception:                # noqa: BLE001
+                    _bidx = 0
+            if _batches:
+                _bidx = max(0, min(_bidx, len(_batches) - 1))
+                _cur = _batches[_bidx]
+                _all_done = all(needs_work_state(state, m) is False for m in _cur)
+                if _all_done and _bidx + 1 < len(_batches):
+                    for _m in _cur:
+                        _stb = state.get(_m) or {}
+                        if int(_stb.get("verified") or 0) >= int(_stb.get("funcs") or 0):
+                            _proj_bt.freeze(ws, _m,
+                                            list(_stb.get("verified_names") or []),
+                                            reason=f"第 {_bidx + 1} 批完成")
+                    _bidx += 1
+                    _bfile.parent.mkdir(parents=True, exist_ok=True)
+                    _bfile.write_text(json.dumps(
+                        {"index": _bidx, "total": len(_batches),
+                         "batches": _batches, "at": time.strftime("%Y-%m-%d %H:%M:%S")},
+                        ensure_ascii=False, indent=1), encoding="utf-8")
+                    if emit:
+                        emit("batch_done", {"done_batch": _bidx,
+                                            "of": len(_batches),
+                                            "next": _batches[_bidx][:4],
+                                            "frozen": _cur[:6]})
+        except Exception:                        # noqa: BLE001
+            pass
+        # ── 收工判定：**依据是业务事实，不是记账**（2026-11-11 治本）──────
+        # 记账（stats["modules"]）是实现细节；把它当"有没有活干"的判据，
+        # 任何一条记账漏了都会让引擎误收工（实测 10:16 / 10:58 两轮）。
+        # 业务事实 = ①端到端红灯还剩多少 ②契约层还有没有欠活的模块。
+        _red_left = 0
+        if cap_cov:
+            _red_left = len([c for c in (cap_cov.get("caps") or {}).values()
+                             if str((c or {}).get("status") or "") != "done"])
+        _contract_work = False
+        try:
+            _contract_work = any(needs_work_state(state, m) for m in contracts)
+        except Exception:                            # noqa: BLE001
+            _contract_work = False
+        if not stats["modules"] and (_red_left or _contract_work):
+            # 记账丢了 ≠ 没活干 → **不许收工**，换打法继续，并把异常报出来。
+            if emit:
+                emit("accounting_lost", {
+                    "round": rnd, "cap_red": _red_left,
+                    "contract_work": bool(_contract_work),
+                    "note": "本轮记账为空但仍有活干（端到端红灯 %d 项 / 契约欠活 %s）"
+                            "→ 不收工，换打法继续"
+                            % (_red_left, "是" if _contract_work else "否")})
+            if strategy_i + 1 < len(strategies):
+                strategy_i += 1
+                strat = strategies[strategy_i]
+            stall = 0
+            return _state()
+        if not stats["modules"]:
+            reason = no_work_reason(state, contracts)
+            # 2026-11-11：收工理由必须**自证**。
+            # 实测 10:16 那轮：因为补丁路径的记账 IndexError 被外层 except 吞掉，
+            # `stats["modules"]` 是空的 → 这里判成「没有可执行的工作」→ 收工，
+            # 而**这一轮其实写了东西**（author_start / patch_tools 都在日志里）。
+            # 收工理由不能只说「没活干」，得说清这一轮到底干了什么。
+            _wrote = [m for m in (stats.get("modules") or []) if m.get("ok")]
+            if _wrote:
+                reason = (f"本轮写了 {len(_wrote)} 个模块但记账为空（引擎记账异常）：{reason}")
+            # 2026-11-10：契约全过 ≠ 写完了。
+            # 如果还有端到端红灯能力，必须**如实写进收工理由** ——
+            # 以前一律写"全部通过验收"，交付物却有一半端点 404。
+            if cap_red:
+                _red_n = len([c for c in (cap_cov.get("caps") or {}).values()
+                              if str((c or {}).get("status") or "") != "done"])
+                reason = (f"模块契约已全过，但**端到端还有 {_red_n} 项能力未通过**"
+                          f"（涉及模块 {', '.join(sorted(cap_red)[:5])}）：{reason}")
+            # 2026-11-11（§20.4 落点 6）：**业务流没过也算"没做完"**，
+            # 收工理由必须写明 —— 否则"能力全绿"会被读成"系统可用"，
+            # 而实测 business_flow passed=0 时系统主流程一条都不通。
+            if biz_flow and biz_flow.get("ok") is False:
+                _bf_pass = int(biz_flow.get("passed") or 0)
+                _bf_tot = int(biz_flow.get("total") or 0)
+                _bf_why = str(biz_flow.get("reason") or "")[:120]
+                reason = (f"**业务流未通过**（{_bf_pass}/{_bf_tot} 条业务不变量"
+                          f"{'：' + _bf_why if _bf_why else ''}）：{reason}")
+            # §20.4 落点 4：契约声明的产物文件还没齐 → 不许说"做完了"。
+            # 语义与 needs_work 一致（不回滚已写好的代码，只是不许收工）：
+            # 回滚会惩罚无关的正确工作；"收不了工"才是对的口径。
+            try:
+                _arts_all = [a for _c in contracts.values()
+                             for a in (getattr(_c, "artifacts", None) or [])]
+                _miss_arts = (contract_mod.missing_artifacts(ws, _arts_all)
+                              if _arts_all else [])
+            except Exception:                        # noqa: BLE001
+                _miss_arts = []
+            if _miss_arts:
+                _names = "、".join(str(x.get("path")) for x in _miss_arts[:4])
+                reason = (f"**产物文件未产出**（{_names}"
+                          f"{' 等' if len(_miss_arts) > 4 else ''}）：{reason}")
+            # §20.6 C 档：工程声明（迁移/锁文件/编排/健康端点/可观测性）未兑现 →
+            # 不许只说"能力没通过"，收工理由必须逐条点名（用 enterprise.summary）。
+            _eng_res = {"ok": True, "fails": []}
+            try:
+                _eng_text = "\n".join(dict.fromkeys(
+                    str(getattr(_c, "full_text", "") or getattr(_c, "raw", "") or "")
+                    for _c in contracts.values()))
+                _eng_specs = enterprise.parse_sections(_eng_text)
+                if _eng_specs:
+                    _eng_res = enterprise.run(ws, _eng_specs)
+                _eng_why = enterprise.summary(_eng_res)
+            except Exception:                        # noqa: BLE001
+                _eng_why = ""
+            if _eng_why:
+                reason = f"{_eng_why}：{reason}"
+            if emit:
+                emit("stop", {"round": rnd, "reason": reason, "verified": verified,
+                              "cap_red": len(cap_red),
+                              "artifacts_missing": [x.get("path") for x in _miss_arts[:6]],
+                              "engineering_missing": [x.get("path") for x in
+                                                      (_eng_res.get("fails") or [])[:6]],
+                              "biz_flow": (biz_flow or {}).get("ok")})
+            return _stop(_state())
+        # 全都撞了写次数上限 → 再转下去只会白花 architect 的钱（实测空转了 7 轮）
+        capped = stats.get("capped") or []
+        if capped and not any(m.get("ok") for m in stats["modules"]):
+            reason = (f"写次数到顶，停止重写：{', '.join(capped[:4])}"
+                      f"（每档最多 {stats.get('write_per_tier') or write_per_tier} 次，可用档位已试完，已列入交付报告）")
+            if emit:
+                emit("stop", {"round": rnd, "reason": reason})
+            return _stop(_state())
+        return _state()
+
+    _s = _state()
+    _s["early"] = None
+    return _s
+
+
+def _night_build_one(*, _cal_ord=None,
+               _ord_effort=None,
+               _policy=None,
+               abandoned=None,
+               after=None,
+               after2=None,
+               before_bytes=None,
+               blocked=None,
+               contracts=None,
+               done=None,
+               effective_plan=None,
+               emit=None,
+               escalate_after=None,
+               fp=None,
+               go=None,
+               grew=None,
+               hard=None,
+               improved=None,
+               lvl=None,
+               n_fail=None,
+               n_try=None,
+               now_verified=None,
+               nxt=None,
+               o=None,
+               oid=None,
+               okey=None,
+               orders=None,
+               pol=None,
+               prev_mod_verified=None,
+               r=None,
+               reason_txt=None,
+               rec=None,
+               remote_code_used=None,
+               rnd=None,
+               rr=None,
+               s=None,
+               state=None,
+               step=None,
+               steps=None,
+               target=None,
+               task_id=None,
+               tier_fail=None,
+               tier_of=None,
+               use_remote=None,
+               used_tier=None,
+               verified=None,
+               why=None,
+               worker_model=None,
+               ws=None) -> dict:
+    """（2026-12-03，I3 拆分）从 _night_run_rounds 搬出的整块。
+
+    状态进出显式：需要的外部状态从参数进来，改动过的从返回值交回。
+    块内属于宿主循环的 break/continue 已改写为"交回状态"，
+    块内的提前 return 改为交回 early（调用方收到就收工）。**行为逐字不变**。
+    """
+
+    def _state() -> dict:
+        """交回本块改过的状态（键名即变量名）。"""
+        return {
+        "done": done,
+        }
+
+    def _stop(res) -> dict:
+        """提前收工：交回结果与当前状态。"""
+        _s = _state()
+        _s["early"] = res
+        return _s
+
+    # 块内新建、之后才被读到的变量：先给 None，某条路径没赋值时交回 None
+    for o in orders[:5]:
+        oid = workorder.add(task_id, rnd, o["kind"], o["target"], o.get("symbol", ""),
+                            o.get("acceptance", ""), o.get("detail", ""))
+        # 回归保护①：动手前留一份字节快照（worker 可能把"已经正确"的函数改坏）
+        target = o.get("target") or ""
+        fp = (ws / target) if target.endswith(".py") else None
+        try:
+            before_bytes = fp.read_bytes() if fp and fp.exists() else None
+        except OSError:
+            before_bytes = None
+        prev_mod_verified = dict(state.get(target) or {}).get("verified", 0)
+        # 这一单用到的**远端思考档**（空 = 本地档跑的，不进写作台账：
+        # 本地档不是远端思考档，记进去会污染"各档成功率"和 proven_floor）。
+        _ord_effort = ""
+        try:
+            if (o.get("kind") or "") == "add_test":
+                # add_test 不走模型：断言由契约渲染（模型写的弱测试是实测过的坑）
+                r = iterate.add_engine_tests(ws, contracts, o.get("target") or "")
+            elif use_remote and _remote_available() and \
+                    min(tier_of.get(okey(o), 0), max(0, len(steps) - 1)) > 0:
+                # 阶梯第 0 档是**本地模型**（0 token 的手脚档，省 token）。
+                # 只有本地连续失败到阈值，才升到远端主力：flash:none → … → pro:max。
+                lvl = min(tier_of.get(okey(o), 0), max(0, len(steps) - 1))
+                step = steps[lvl]
+                _ord_effort = str(step.get("effort") or "none")
+                r = iterate.execute_order_remote(
+                    ws, o, evidence=str(o.get("detail") or ""), brief="",
+                    task_id=task_id, emit=emit, plan=effective_plan,
+                    contract=contracts.get(o.get("target")), as_author=True,
+                    step_index=lvl)
+                used_tier[okey(o)] = lvl
+                remote_code_used += 1
+                if emit:
+                    emit("tier", {"order": workorder.describe(o)[:60],
+                                  "tier": lvl + 1, "of": len(steps),
+                                  "by": f"{step.get('profile_id')}:{step.get('effort')}",
+                                  "ok": bool(r.get("ok"))})
+                if not r.get("ok") and not _is_transient_fail(r.get("reason")):
+                    n_try = tier_fail.get(okey(o), 0) + 1
+                    tier_fail[okey(o)] = n_try
+                    if n_try >= escalate_after and lvl + 1 < len(steps):
+                        tier_of[okey(o)] = lvl + 1
+                        tier_fail[okey(o)] = 0
+                        if emit:
+                            nxt = steps[lvl + 1]
+                            emit("escalate", {
+                                "order": workorder.describe(o)[:60],
+                                "from": f"{step.get('profile_id')}:{step.get('effort')}",
+                                "to": f"{nxt.get('profile_id')}:{nxt.get('effort')}",
+                                "fails": n_try})
+                elif r.get("ok"):
+                    tier_fail[okey(o)] = 0
+            else:
+                # 第 0 档：本地模型（0 token）。失败达阈值后下一轮自动升到远端。
+                r = iterate.execute_local(ws, o, worker_model, attempts=2, emit=emit,
+                                          contract=contracts.get(o.get("target")),
+                                          plan=effective_plan)
+                if not r.get("ok") and not _is_transient_fail(r.get("reason")):
+                    n_try = tier_fail.get(okey(o), 0) + 1
+                    tier_fail[okey(o)] = n_try
+                    if n_try >= escalate_after and len(steps) > 1:
+                        tier_of[okey(o)] = 1
+                        tier_fail[okey(o)] = 0
+                        if emit:
+                            nxt = steps[1]
+                            emit("escalate", {
+                                "order": workorder.describe(o)[:60],
+                                "from": "local",
+                                "to": f"{nxt.get('profile_id')}:{nxt.get('effort')}",
+                                "fails": n_try})
+        except Exception as exc:             # 单张异常一律降级为"这张没过"
+            r = {"ok": False, "reason": f"{type(exc).__name__}: {exc}"[:120]}
+        after = iterate.inspect(ws, contracts)
+        # 回归保护②：该模块已验收数掉了 → 回滚文件，这张单判失败
+        if before_bytes is not None and \
+                (after.get(target) or {}).get("verified", 0) < prev_mod_verified:
+            try:
+                fp.write_bytes(before_bytes)
+            except OSError:
+                pass
+            after = iterate.inspect(ws, contracts)
+            r = {"ok": False,
+                 "reason": f"回归：这张单让 {target} 的已验收数从 "
+                           f"{prev_mod_verified} 掉到 "
+                           f"{(after.get(target) or {}).get('verified', 0)}，已回滚"}
+        now_verified = sum(s["verified"] for s in after.values())
+        improved = now_verified > verified or bool(r.get("files"))
+        workorder.close(oid, bool(r.get("ok") and improved),
+                        json.dumps(r, ensure_ascii=False)[:800])
+        # 记一条**工作单级**尝试（只记远端档；kind="order"）。
+        # 为什么单列一种 kind：工作单成功只说明"这个函数在这档能写对"，
+        # 推不出"整个模块在这档能写对" → 不能进 proven_floor（模块级证据）。
+        # 2026-11-10 之前这条路径**完全不记账**，算出来的成功率是残缺的。
+        if _ord_effort:
+            try:
+                from . import calibration as _cal_ord
+                _cal_ord.record_attempt(ws, path=str(o.get("target") or ""),
+                                        effort=_ord_effort,
+                                        ok=bool(r.get("ok") and improved),
+                                        kind="order")
+            except Exception:                # noqa: BLE001
+                pass
+        if emit:
+            emit("order_done" if (r.get("ok") and improved) else "order_failed",
+                 {"round": rnd, "order": workorder.describe(o),
+                  "applied": r.get("applied"), "reason": r.get("reason")})
+        if r.get("ok") and improved:
+            done += 1
+            blocked[okey(o)] = 0
+            abandoned.pop(okey(o), None)
+            # 解决之后**立刻回到最低档**：高档次只用来"把这一单救回来"，
+            # 不该被后面的单继承 —— 否则一次难题会让整晚都用最贵的档跑。
+            if tier_of.get(okey(o), 0) > 0:
+                if emit:
+                    emit("tier_reset", {"order": workorder.describe(o)[:60],
+                                        "from": tier_of.get(okey(o), 0) + 1})
+                tier_of[okey(o)] = 0
+            tier_fail[okey(o)] = 0
+        else:
+            # 隔离前的最后一档：让远端直接把这张单做出来。
+            # 什么时候升级**由模式决定**（core/policy.py）：造物模式下一旦本地被硬判据
+            # 判红就升级（不再等满 2 次，本地小模型做不出来的东西多试只是烧时间）；
+            # 精修模式仍按"连续失败 2 次 + 人工批准"走。
+            n_fail = blocked.get(okey(o), 0) + 1
+            hard = _is_hard_failure(r.get("reason"))
+            go, why = _policy.should_escalate(pol, n_fail, hard, remote_code_used)
+            if go and _remote_available():
+                remote_code_used += 1
+                if emit:
+                    emit("escalate", {"round": rnd, "order": workorder.describe(o),
+                                      "why": why, "used": remote_code_used,
+                                      "budget": pol.remote_code_budget})
+                try:
+                    rr = iterate.execute_order_remote(
+                        ws, o, evidence=str(r.get("reason") or ""),
+                        brief=str(o.get("detail") or ""), task_id=task_id, emit=emit,
+                        plan=effective_plan,
+                        contract=contracts.get(o.get("target")))
+                except Exception as exc:         # noqa: BLE001
+                    rr = {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+                if emit:
+                    emit("rescue", {"round": rnd, "order": workorder.describe(o),
+                                    "ok": bool(rr.get("ok")),
+                                    "reason": str(rr.get("reason") or "")[:200]})
+                if rr.get("ok"):
+                    after2 = iterate.inspect(ws, contracts)
+                    grew = sum(s["verified"] for s in after2.values()) > now_verified
+                    blocked[okey(o)] = 0
+                    abandoned.pop(okey(o), None)
+                    if grew:
+                        done += 1
+                    workorder.close(oid, True, json.dumps(rr, ensure_ascii=False)[:400])
+                    # 救援那次远端调用也记一条（execute_order_remote 默认 step_index=0）。
+                    try:
+                        from . import calibration as _cal_ord
+                        _cal_ord.record_attempt(
+                            ws, path=str(o.get("target") or ""),
+                            effort=str((steps[0] if steps else {}).get("effort") or "none"),
+                            ok=bool(rr.get("ok")), kind="order")
+                    except Exception:            # noqa: BLE001
+                        pass
+                    continue
+                r = rr                           # 远端也没救回来：把它的原因记进阻断统计
+            blocked[okey(o)] = n_fail
+            reason_txt = str(r.get("reason") or "（没有更具体的原因）")[:300]
+            rec = abandoned.setdefault(okey(o), {
+                "order": workorder.describe(o), "target": o.get("target"),
+                "symbol": o.get("symbol") or "", "fails": 0,
+                "reason": reason_txt, "detail": str(o.get("detail") or "")[:160],
+            })
+            rec["fails"] = n_fail
+            rec["reason"] = reason_txt
+            rec["remote_tried"] = bool(_remote_available() and n_fail >= 2)
+
+    _s = _state()
+    _s["early"] = None
+    return _s
+
+
 def _night_run_rounds(*, MAX_THINK_ON=None,
                _batches=None,
                _bp_mod=None,
@@ -1184,387 +1706,228 @@ def _night_run_rounds(*, MAX_THINK_ON=None,
         # ===== 新路径（唯一）：整文件生成 =====
         # 旧路径（逐符号本地写 + 远端救单）已废弃：把最弱的一环放在写代码的位置上，
         # 再用远端反复返工，既慢又贵。这里整体交给远端写整文件，本地只做机械验收。
-        if use_remote and _remote_available() and pol.code_author in ("remote", "ladder"):
-            _cst = _code_start_tier(pol, steps)
-            if emit:
-                emit("code_tier", {"mode": getattr(pol, "effort_mode", "ladder"),
-                                   "start": _cst, "of": len(steps),
-                                   "model": (steps[_cst].get("profile_id") if steps else "?"),
-                                   "why": ("单模型：思考强度由系统按需求/难度自动选"
-                                           if getattr(pol, "effort_mode", "") == "auto"
-                                           else "从最低强度起，逐档升")})
-            stats = _author_round(ws, contracts, state, effective_plan, steps,
-                                  tier_of, tier_fail, escalate_after, task_id,
-                                  emit=emit, local_model=worker_model,
-                                  budget_left=None,
-                                  dec_used=dec_used, write_used=write_used,
-                                  write_per_tier=write_per_tier,
-                                  requirement=requirement, start_tier=_cst,
-                                  effort_mode=str(getattr(pol, "effort_mode", "ladder")),
-                                  cap_red=cap_red, cap_detail=cap_detail,
-                                  cap_endpoints=cap_endpoints,
-                                  cap_recent=cap_recent, cap_round=rnd,
-                                  # 上一轮的业务流结果（第一次是 None）：
-                                  # 业务流没过 → 这一轮优先补它缺的角色模块（§20.4 落点 6）
-                                  biz_flow=biz_flow)
-            cap_recent = {str(m.get("path") or "") for m in (stats.get("modules") or [])}
-            remote_code_used += sum(1 for m in stats["modules"] if m.get("ok"))
-            if stats.get("isolate_degraded"):
-                iso_degraded.extend(stats["isolate_degraded"])
-            # 2026-11-09：远端**配置问题**（401/402/403）→ 立刻终止整夜。
-            # 理由：换 key / 充值 / 改端点才能解决，重试与继续跑都没有意义，
-            # 而继续跑只会被记成"模型不会写"或"检测到振荡"，把一个配置问题
-            # 变成一场 puzzling 的失败。这里 break 就在 `for rnd` 里，语义正确。
-            if stats.get("remote_fatal"):
-                reason = f"**远端配置问题，已立即收工**：{stats['remote_fatal']}"
-                need_human = reason   # 换 key/充值才能解决，重试没有意义
-                return _state()
-            if stats.get("system_issues"):
-                try:
-                    from . import author as _a2
-                    _a2.save_issues(ws, stats["system_issues"])
-                except Exception:            # noqa: BLE001
-                    pass
-            if emit and stats["modules"]:
-                emit("author_round", {"round": rnd,
-                                      "modules": [(m["path"], m["ok"], m["tier"])
-                                                  for m in stats["modules"]],
-                                      "issues": len(stats.get("system_issues") or [])})
-            # ---- 接线（写码后立刻把新路由挂上）----
-            # 2026-11-10：造物模式以前**从不接线** —— 远端把处理函数写对了、
-            # 契约判据全过，但路由没挂到 app 上 → 端到端 404 → 交付物不能用。
-            # 实测 `web_routes.json` 停在 2026-11-09 16:34，之后 4 轮甲方夜班
-            # 写出的新模块路由**一个都没接上**。接线是纯机械动作（零 token）。
-            if bp is not None and bp.caps:
-                try:
-                    from . import openhouse as _oh
-                    _wired = _oh.wire(ws, bp, emit=emit, route_funcs=_route_funcs)
-                    if _wired:
-                        cap_done.clear()          # 路由变了 → 能力要重测
-                except Exception as exc:         # noqa: BLE001
-                    if emit:
-                        emit("notice", {"message": f"接线跳过：{type(exc).__name__}"})
-            # 没有可写的模块了 → 收工（实测：8/8 之后还空转了 3 轮 architect，
-            # 每轮都是"没有可执行的工作单"，纯白花）
-            # ===== 第3项：批间闭环 =====
-            # 当前批全部满分 → 冻结写盘 → 批次指针 +1（落盘，重启可续跑）
-            try:
-                from . import project as _proj_bt
-                _order = _proj_bt.order_modules(contracts)
-                _batches = _proj_bt.batch_plan(_order, 4)
-                _bfile = ws / ".sixcoder" / "batches.json"
-                _bidx = 0
-                if _bfile.exists():
-                    try:
-                        _bidx = int(json.loads(_bfile.read_text(encoding="utf-8")
-                                               ).get("index") or 0)
-                    except Exception:                # noqa: BLE001
-                        _bidx = 0
-                if _batches:
-                    _bidx = max(0, min(_bidx, len(_batches) - 1))
-                    _cur = _batches[_bidx]
-                    _all_done = all(needs_work_state(state, m) is False for m in _cur)
-                    if _all_done and _bidx + 1 < len(_batches):
-                        for _m in _cur:
-                            _stb = state.get(_m) or {}
-                            if int(_stb.get("verified") or 0) >= int(_stb.get("funcs") or 0):
-                                _proj_bt.freeze(ws, _m,
-                                                list(_stb.get("verified_names") or []),
-                                                reason=f"第 {_bidx + 1} 批完成")
-                        _bidx += 1
-                        _bfile.parent.mkdir(parents=True, exist_ok=True)
-                        _bfile.write_text(json.dumps(
-                            {"index": _bidx, "total": len(_batches),
-                             "batches": _batches, "at": time.strftime("%Y-%m-%d %H:%M:%S")},
-                            ensure_ascii=False, indent=1), encoding="utf-8")
-                        if emit:
-                            emit("batch_done", {"done_batch": _bidx,
-                                                "of": len(_batches),
-                                                "next": _batches[_bidx][:4],
-                                                "frozen": _cur[:6]})
-            except Exception:                        # noqa: BLE001
-                pass
-            # ── 收工判定：**依据是业务事实，不是记账**（2026-11-11 治本）──────
-            # 记账（stats["modules"]）是实现细节；把它当"有没有活干"的判据，
-            # 任何一条记账漏了都会让引擎误收工（实测 10:16 / 10:58 两轮）。
-            # 业务事实 = ①端到端红灯还剩多少 ②契约层还有没有欠活的模块。
-            _red_left = 0
-            if cap_cov:
-                _red_left = len([c for c in (cap_cov.get("caps") or {}).values()
-                                 if str((c or {}).get("status") or "") != "done"])
-            _contract_work = False
-            try:
-                _contract_work = any(needs_work_state(state, m) for m in contracts)
-            except Exception:                            # noqa: BLE001
-                _contract_work = False
-            if not stats["modules"] and (_red_left or _contract_work):
-                # 记账丢了 ≠ 没活干 → **不许收工**，换打法继续，并把异常报出来。
-                if emit:
-                    emit("accounting_lost", {
-                        "round": rnd, "cap_red": _red_left,
-                        "contract_work": bool(_contract_work),
-                        "note": "本轮记账为空但仍有活干（端到端红灯 %d 项 / 契约欠活 %s）"
-                                "→ 不收工，换打法继续"
-                                % (_red_left, "是" if _contract_work else "否")})
-                if strategy_i + 1 < len(strategies):
-                    strategy_i += 1
-                    strat = strategies[strategy_i]
-                stall = 0
-                break
-            if not stats["modules"]:
-                reason = no_work_reason(state, contracts)
-                # 2026-11-11：收工理由必须**自证**。
-                # 实测 10:16 那轮：因为补丁路径的记账 IndexError 被外层 except 吞掉，
-                # `stats["modules"]` 是空的 → 这里判成「没有可执行的工作」→ 收工，
-                # 而**这一轮其实写了东西**（author_start / patch_tools 都在日志里）。
-                # 收工理由不能只说「没活干」，得说清这一轮到底干了什么。
-                _wrote = [m for m in (stats.get("modules") or []) if m.get("ok")]
-                if _wrote:
-                    reason = (f"本轮写了 {len(_wrote)} 个模块但记账为空（引擎记账异常）：{reason}")
-                # 2026-11-10：契约全过 ≠ 写完了。
-                # 如果还有端到端红灯能力，必须**如实写进收工理由** ——
-                # 以前一律写"全部通过验收"，交付物却有一半端点 404。
-                if cap_red:
-                    _red_n = len([c for c in (cap_cov.get("caps") or {}).values()
-                                  if str((c or {}).get("status") or "") != "done"])
-                    reason = (f"模块契约已全过，但**端到端还有 {_red_n} 项能力未通过**"
-                              f"（涉及模块 {', '.join(sorted(cap_red)[:5])}）：{reason}")
-                # 2026-11-11（§20.4 落点 6）：**业务流没过也算"没做完"**，
-                # 收工理由必须写明 —— 否则"能力全绿"会被读成"系统可用"，
-                # 而实测 business_flow passed=0 时系统主流程一条都不通。
-                if biz_flow and biz_flow.get("ok") is False:
-                    _bf_pass = int(biz_flow.get("passed") or 0)
-                    _bf_tot = int(biz_flow.get("total") or 0)
-                    _bf_why = str(biz_flow.get("reason") or "")[:120]
-                    reason = (f"**业务流未通过**（{_bf_pass}/{_bf_tot} 条业务不变量"
-                              f"{'：' + _bf_why if _bf_why else ''}）：{reason}")
-                # §20.4 落点 4：契约声明的产物文件还没齐 → 不许说"做完了"。
-                # 语义与 needs_work 一致（不回滚已写好的代码，只是不许收工）：
-                # 回滚会惩罚无关的正确工作；"收不了工"才是对的口径。
-                try:
-                    _arts_all = [a for _c in contracts.values()
-                                 for a in (getattr(_c, "artifacts", None) or [])]
-                    _miss_arts = (contract_mod.missing_artifacts(ws, _arts_all)
-                                  if _arts_all else [])
-                except Exception:                        # noqa: BLE001
-                    _miss_arts = []
-                if _miss_arts:
-                    _names = "、".join(str(x.get("path")) for x in _miss_arts[:4])
-                    reason = (f"**产物文件未产出**（{_names}"
-                              f"{' 等' if len(_miss_arts) > 4 else ''}）：{reason}")
-                # §20.6 C 档：工程声明（迁移/锁文件/编排/健康端点/可观测性）未兑现 →
-                # 不许只说"能力没通过"，收工理由必须逐条点名（用 enterprise.summary）。
-                _eng_res = {"ok": True, "fails": []}
-                try:
-                    _eng_text = "\n".join(dict.fromkeys(
-                        str(getattr(_c, "full_text", "") or getattr(_c, "raw", "") or "")
-                        for _c in contracts.values()))
-                    _eng_specs = enterprise.parse_sections(_eng_text)
-                    if _eng_specs:
-                        _eng_res = enterprise.run(ws, _eng_specs)
-                    _eng_why = enterprise.summary(_eng_res)
-                except Exception:                        # noqa: BLE001
-                    _eng_why = ""
-                if _eng_why:
-                    reason = f"{_eng_why}：{reason}"
-                if emit:
-                    emit("stop", {"round": rnd, "reason": reason, "verified": verified,
-                                  "cap_red": len(cap_red),
-                                  "artifacts_missing": [x.get("path") for x in _miss_arts[:6]],
-                                  "engineering_missing": [x.get("path") for x in
-                                                          (_eng_res.get("fails") or [])[:6]],
-                                  "biz_flow": (biz_flow or {}).get("ok")})
-                return _state()
-            # 全都撞了写次数上限 → 再转下去只会白花 architect 的钱（实测空转了 7 轮）
-            capped = stats.get("capped") or []
-            if capped and not any(m.get("ok") for m in stats["modules"]):
-                reason = (f"写次数到顶，停止重写：{', '.join(capped[:4])}"
-                          f"（每档最多 {stats.get('write_per_tier') or write_per_tier} 次，可用档位已试完，已列入交付报告）")
-                if emit:
-                    emit("stop", {"round": rnd, "reason": reason})
-                return _state()
-            break
+            _av = locals()
+            _blk = _night_dispatch_orders(**{k: _av[k] for k in ("_a2", "_all_done", "_arts_all", "_batches", "_bf_pass", "_bf_tot", "_bf_why", "_bfile", "_bidx", "_c", "_contract_work", "_cst", "_cur", "_eng_res", "_eng_specs", "_eng_text", "_eng_why", "_m", "_miss_arts", "_names", "_oh", "_order", "_proj_bt", "_red_left", "_red_n", "_stb", "_wired", "_wrote", "a", "biz_flow", "c", "cap_cov", "cap_detail", "cap_recent", "cap_red", "capped", "dec_used", "m", "reason", "state", "stats", "strategy_i", "verified", "worker_model", "write_used", "x",) if k in _av})
+            remote_code_used = _blk["remote_code_used"]
+            strat = _blk["strat"]
+            if _blk.get("early") is not None:
+                return _blk["early"]
 
         done = 0
-        for o in orders[:5]:
-            oid = workorder.add(task_id, rnd, o["kind"], o["target"], o.get("symbol", ""),
-                                o.get("acceptance", ""), o.get("detail", ""))
-            # 回归保护①：动手前留一份字节快照（worker 可能把"已经正确"的函数改坏）
-            target = o.get("target") or ""
-            fp = (ws / target) if target.endswith(".py") else None
-            try:
-                before_bytes = fp.read_bytes() if fp and fp.exists() else None
-            except OSError:
-                before_bytes = None
-            prev_mod_verified = dict(state.get(target) or {}).get("verified", 0)
-            # 这一单用到的**远端思考档**（空 = 本地档跑的，不进写作台账：
-            # 本地档不是远端思考档，记进去会污染"各档成功率"和 proven_floor）。
-            _ord_effort = ""
-            try:
-                if (o.get("kind") or "") == "add_test":
-                    # add_test 不走模型：断言由契约渲染（模型写的弱测试是实测过的坑）
-                    r = iterate.add_engine_tests(ws, contracts, o.get("target") or "")
-                elif use_remote and _remote_available() and \
-                        min(tier_of.get(okey(o), 0), max(0, len(steps) - 1)) > 0:
-                    # 阶梯第 0 档是**本地模型**（0 token 的手脚档，省 token）。
-                    # 只有本地连续失败到阈值，才升到远端主力：flash:none → … → pro:max。
-                    lvl = min(tier_of.get(okey(o), 0), max(0, len(steps) - 1))
-                    step = steps[lvl]
-                    _ord_effort = str(step.get("effort") or "none")
-                    r = iterate.execute_order_remote(
-                        ws, o, evidence=str(o.get("detail") or ""), brief="",
-                        task_id=task_id, emit=emit, plan=effective_plan,
-                        contract=contracts.get(o.get("target")), as_author=True,
-                        step_index=lvl)
-                    used_tier[okey(o)] = lvl
-                    remote_code_used += 1
-                    if emit:
-                        emit("tier", {"order": workorder.describe(o)[:60],
-                                      "tier": lvl + 1, "of": len(steps),
-                                      "by": f"{step.get('profile_id')}:{step.get('effort')}",
-                                      "ok": bool(r.get("ok"))})
-                    if not r.get("ok") and not _is_transient_fail(r.get("reason")):
-                        n_try = tier_fail.get(okey(o), 0) + 1
-                        tier_fail[okey(o)] = n_try
-                        if n_try >= escalate_after and lvl + 1 < len(steps):
-                            tier_of[okey(o)] = lvl + 1
-                            tier_fail[okey(o)] = 0
-                            if emit:
-                                nxt = steps[lvl + 1]
-                                emit("escalate", {
-                                    "order": workorder.describe(o)[:60],
-                                    "from": f"{step.get('profile_id')}:{step.get('effort')}",
-                                    "to": f"{nxt.get('profile_id')}:{nxt.get('effort')}",
-                                    "fails": n_try})
-                    elif r.get("ok"):
-                        tier_fail[okey(o)] = 0
-                else:
-                    # 第 0 档：本地模型（0 token）。失败达阈值后下一轮自动升到远端。
-                    r = iterate.execute_local(ws, o, worker_model, attempts=2, emit=emit,
-                                              contract=contracts.get(o.get("target")),
-                                              plan=effective_plan)
-                    if not r.get("ok") and not _is_transient_fail(r.get("reason")):
-                        n_try = tier_fail.get(okey(o), 0) + 1
-                        tier_fail[okey(o)] = n_try
-                        if n_try >= escalate_after and len(steps) > 1:
-                            tier_of[okey(o)] = 1
-                            tier_fail[okey(o)] = 0
-                            if emit:
-                                nxt = steps[1]
-                                emit("escalate", {
-                                    "order": workorder.describe(o)[:60],
-                                    "from": "local",
-                                    "to": f"{nxt.get('profile_id')}:{nxt.get('effort')}",
-                                    "fails": n_try})
-            except Exception as exc:             # 单张异常一律降级为"这张没过"
-                r = {"ok": False, "reason": f"{type(exc).__name__}: {exc}"[:120]}
-            after = iterate.inspect(ws, contracts)
-            # 回归保护②：该模块已验收数掉了 → 回滚文件，这张单判失败
-            if before_bytes is not None and \
-                    (after.get(target) or {}).get("verified", 0) < prev_mod_verified:
-                try:
-                    fp.write_bytes(before_bytes)
-                except OSError:
-                    pass
-                after = iterate.inspect(ws, contracts)
-                r = {"ok": False,
-                     "reason": f"回归：这张单让 {target} 的已验收数从 "
-                               f"{prev_mod_verified} 掉到 "
-                               f"{(after.get(target) or {}).get('verified', 0)}，已回滚"}
-            now_verified = sum(s["verified"] for s in after.values())
-            improved = now_verified > verified or bool(r.get("files"))
-            workorder.close(oid, bool(r.get("ok") and improved),
-                            json.dumps(r, ensure_ascii=False)[:800])
-            # 记一条**工作单级**尝试（只记远端档；kind="order"）。
-            # 为什么单列一种 kind：工作单成功只说明"这个函数在这档能写对"，
-            # 推不出"整个模块在这档能写对" → 不能进 proven_floor（模块级证据）。
-            # 2026-11-10 之前这条路径**完全不记账**，算出来的成功率是残缺的。
-            if _ord_effort:
-                try:
-                    from . import calibration as _cal_ord
-                    _cal_ord.record_attempt(ws, path=str(o.get("target") or ""),
-                                            effort=_ord_effort,
-                                            ok=bool(r.get("ok") and improved),
-                                            kind="order")
-                except Exception:                # noqa: BLE001
-                    pass
-            if emit:
-                emit("order_done" if (r.get("ok") and improved) else "order_failed",
-                     {"round": rnd, "order": workorder.describe(o),
-                      "applied": r.get("applied"), "reason": r.get("reason")})
-            if r.get("ok") and improved:
-                done += 1
-                blocked[okey(o)] = 0
-                abandoned.pop(okey(o), None)
-                # 解决之后**立刻回到最低档**：高档次只用来"把这一单救回来"，
-                # 不该被后面的单继承 —— 否则一次难题会让整晚都用最贵的档跑。
-                if tier_of.get(okey(o), 0) > 0:
-                    if emit:
-                        emit("tier_reset", {"order": workorder.describe(o)[:60],
-                                            "from": tier_of.get(okey(o), 0) + 1})
-                    tier_of[okey(o)] = 0
-                tier_fail[okey(o)] = 0
-            else:
-                # 隔离前的最后一档：让远端直接把这张单做出来。
-                # 什么时候升级**由模式决定**（core/policy.py）：造物模式下一旦本地被硬判据
-                # 判红就升级（不再等满 2 次，本地小模型做不出来的东西多试只是烧时间）；
-                # 精修模式仍按"连续失败 2 次 + 人工批准"走。
-                n_fail = blocked.get(okey(o), 0) + 1
-                hard = _is_hard_failure(r.get("reason"))
-                go, why = _policy.should_escalate(pol, n_fail, hard, remote_code_used)
-                if go and _remote_available():
-                    remote_code_used += 1
-                    if emit:
-                        emit("escalate", {"round": rnd, "order": workorder.describe(o),
-                                          "why": why, "used": remote_code_used,
-                                          "budget": pol.remote_code_budget})
-                    try:
-                        rr = iterate.execute_order_remote(
-                            ws, o, evidence=str(r.get("reason") or ""),
-                            brief=str(o.get("detail") or ""), task_id=task_id, emit=emit,
-                            plan=effective_plan,
-                            contract=contracts.get(o.get("target")))
-                    except Exception as exc:         # noqa: BLE001
-                        rr = {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
-                    if emit:
-                        emit("rescue", {"round": rnd, "order": workorder.describe(o),
-                                        "ok": bool(rr.get("ok")),
-                                        "reason": str(rr.get("reason") or "")[:200]})
-                    if rr.get("ok"):
-                        after2 = iterate.inspect(ws, contracts)
-                        grew = sum(s["verified"] for s in after2.values()) > now_verified
-                        blocked[okey(o)] = 0
-                        abandoned.pop(okey(o), None)
-                        if grew:
-                            done += 1
-                        workorder.close(oid, True, json.dumps(rr, ensure_ascii=False)[:400])
-                        # 救援那次远端调用也记一条（execute_order_remote 默认 step_index=0）。
-                        try:
-                            from . import calibration as _cal_ord
-                            _cal_ord.record_attempt(
-                                ws, path=str(o.get("target") or ""),
-                                effort=str((steps[0] if steps else {}).get("effort") or "none"),
-                                ok=bool(rr.get("ok")), kind="order")
-                        except Exception:            # noqa: BLE001
-                            pass
-                        continue
-                    r = rr                           # 远端也没救回来：把它的原因记进阻断统计
-                blocked[okey(o)] = n_fail
-                reason_txt = str(r.get("reason") or "（没有更具体的原因）")[:300]
-                rec = abandoned.setdefault(okey(o), {
-                    "order": workorder.describe(o), "target": o.get("target"),
-                    "symbol": o.get("symbol") or "", "fails": 0,
-                    "reason": reason_txt, "detail": str(o.get("detail") or "")[:160],
-                })
-                rec["fails"] = n_fail
-                rec["reason"] = reason_txt
-                rec["remote_tried"] = bool(_remote_available() and n_fail >= 2)
+        _av = locals()
+        _blk = _night_build_one(**{k: _av[k] for k in ("_cal_ord", "_ord_effort", "_policy", "abandoned", "after", "after2", "before_bytes", "blocked", "contracts", "done", "effective_plan", "emit", "escalate_after", "fp", "go", "grew", "hard", "improved", "lvl", "n_fail", "n_try", "now_verified", "nxt", "o", "oid", "okey", "orders", "pol", "prev_mod_verified", "r", "reason_txt", "rec", "remote_code_used", "rnd", "rr", "s", "state", "step", "steps", "target", "task_id", "tier_fail", "tier_of", "use_remote", "used_tier", "verified", "why", "worker_model", "ws",) if k in _av})
+        done = _blk["done"]
+        if _blk.get("early") is not None:
+            return _blk["early"]
         hist.append({"round": rnd, "verified": verified, "orders": len(orders),
                      "done": done, "strategy": strat})
         if done:
             fatal_rounds = 0
         break
     return _state()
+
+
+def _night_bootstrap_contracts(ws: Path, requirement: str, *, use_remote: bool,
+                                pol, t0: float, emit=None) -> dict:
+    """需求里解析不出结构化契约时，把需求变成契约（2026-12-03，I3 第四步）。
+
+    为什么搬出来：这块 108 行原来长在 _night_inner 里，三条提前收工的路径
+    （歧义等人 / 远端也翻译不出 / 本模式不让远端翻译）混在主流程中间，
+    看主干流程的人得先读完它们才知道下一步是什么。
+
+    返回 {"contracts":…, "requirement":…, "early": NightResult|None}
+    —— early 非空 = **收工**（调用方直接返回它）。
+    行为**逐字不变**：只把"提前 return"改成"交回 early"。
+    """
+    contracts: dict = {}
+
+    def _stop(res) -> dict:
+        """提前收工：把结果与当前状态一起交回调用方。"""
+        return {"contracts": contracts, "requirement": requirement, "early": res}
+
+    fallback = _single_module_fallback(requirement)
+    if fallback:
+        contracts = fallback
+        if emit:
+            emit("notice", {"message": "需求里没有清晰的模块结构，已按单模块兜底解析："
+                                       + ", ".join(sorted(contracts))})
+    elif use_remote and _remote_available() and pol.plan_authority == "remote":
+        from . import contractgen
+        if emit:
+            emit("contract_synth", {"phase": "start", "requirement": requirement[:200]})
+            # 规格的档位/思考/歧义策略单独记一条事件（不动上面那条已裁决的展示字段）
+            emit("spec_policy", {"tier": pol.spec_tier, "thinking": pol.spec_thinking,
+                                 "ambiguity": pol.ambiguity,
+                                 "why": "规格是全链最高杠杆的一步：用最强档+思考产出，"
+                                        "之后每个模块都照它做"})
+        # 规格优先：造物模式用**最强档 + 思考开**产出规格（这是全链最高杠杆的一步）；
+        # 精修模式走阶梯默认，且歧义会停下来问人而不是自己拍板。
+        # 一轮写多少**不是常数 16**：按这一档的输出配额、依赖数、近期一次通过率算（core/dosing）。
+        from . import dosing as _dosing
+        _spec_step = None
+        try:
+            _idx = settings_store.strongest_step_index() \
+                if pol.spec_tier == "strongest" else 0
+            _spec_step = settings_store.ladder_step(_idx)
+        except Exception:                    # noqa: BLE001
+            _spec_step = None
+        _budget = _dosing.context_for(ws, _spec_step)
+        if emit:
+            _n, _why = _dosing.suggest_max_funcs(**_budget)
+            emit("dosing", {"round_allowance": _n, "why": _why,
+                            "capacity_tokens": _budget["capacity"],
+                            "first_pass": _budget["first_pass"]})
+        gen = contractgen.load_or_synthesize(
+            ws, requirement,
+            step_index="strongest" if pol.spec_tier == "strongest" else None,
+            thinking=pol.spec_thinking, ambiguity=pol.ambiguity, budget=_budget)
+        if gen.get("need_human"):
+            # 规格歧义 → 问人。**先等一会儿**（2026-11-24 改）：
+            #
+            # 原来 questions.ask(wait_s=0) 登记完就返回，夜班直接收工等人。
+            # 但 ask() 本来就支持 wait_s：等到答案就继续跑，等不到再收工。
+            # 加这个等待，把"跑一半停下"变成"能自助解决一部分"。
+            #
+            # 默认等 180 秒（可配 SIXCODER_ASK_WAIT_S，设 0 恢复旧行为）：
+            #   · 人在电脑前 -> 前端 /v1/questions 能看到，答完立刻继续
+            #   · 半夜无人 -> 等 3 分钟没答就按老逻辑收工，不浪费整夜
+            try:
+                import os as _os
+                _wait = float(_os.environ.get("SIXCODER_ASK_WAIT_S", "180") or 0)
+            except Exception:                    # noqa: BLE001
+                _wait = 180.0
+            _answered = None
+            try:
+                from . import questions as _qs
+                _r = _qs.ask(ws, gen.get("question") or "规格有歧义", gen.get("options"),
+                             gen.get("why") or "", emit=emit, wait_s=_wait)
+                if _r.get("ok") and _r.get("answer"):
+                    _answered = str(_r["answer"])
+            except Exception:                    # noqa: BLE001
+                pass
+            if _answered:
+                # 人在等待窗口内答了 -> 把答案当补充需求，重新合成契约
+                if emit:
+                    # 400 是 emit 给前端的展示截断：只决定界面里显示多长，
+                    # 完整答复已拼进 requirement 继续跑（下面 _req2 用全文）。
+                    # 判据读的是文件，不读这个字段 —— 属展示类，不是硬限制。
+                    emit("question_answered", {"answer": _answered[:400]})
+                _req2 = (str(requirement)
+                         + "\n\n【人类就歧义的答复】\n" + _answered)
+                gen = contractgen.load_or_synthesize(
+                    ws, _req2,
+                    step_index="strongest" if pol.spec_tier == "strongest" else None,
+                    thinking=pol.spec_thinking, ambiguity=pol.ambiguity,
+                    budget=_budget)
+                if gen.get("need_human"):
+                    # 答了还是不够清楚 -> 照样收工（不无限追问）
+                    return _stop(NightResult(False, spent_s=round(time.time() - t0, 1),
+                                       reason=("答复后歧义仍在，已停下等人拍板：\n- "
+                                               + (gen.get("question") or ""))))
+                # 歧义已解决 -> 回落下面 gen.get("ok") 的正常分支
+            else:
+                # 没等到答案（或 SIXCODER_ASK_WAIT_S=0）-> 按老逻辑收工
+                return _stop(NightResult(False, spent_s=round(time.time() - t0, 1), reason=(
+                    "规格有歧义，已停下等人拍板（不会猜着往下写）：\n- "
+                    + (gen.get("question") or "")
+                    + (f"\n可选：{' / '.join(gen.get('options') or [])}"
+                       if gen.get("options") else ""))))
+        if gen.get("ok"):
+            contracts = gen["contracts"]
+            # 后续所有提示词都用"翻译出来的契约"作为需求原文，语义不会跑偏
+            requirement = gen["text"] + "\n\n【甲方原始需求】\n" + requirement
+            if emit:
+                emit("contract_synth", {"phase": "done", "by": gen.get("by"),
+                                        "modules": sorted(contracts),
+                                        "text": gen["text"][:1200]})
+        else:
+            return _stop(NightResult(False, spent_s=round(time.time() - t0, 1), reason=(
+                "远端也翻译不出可机判的契约：\n- " + "\n- ".join(gen.get("problems") or [])
+                + "\n可以改写成「1) 文件名.py：函数名(参数: 类型) -> 返回类型：一句行为 + 一条示例」。")))
+    else:
+        return _stop(NightResult(False, spent_s=round(time.time() - t0, 1), reason=(
+            "需求里没有解析出模块契约（当前模式下不会让远端替你翻译）。请按这个格式写：\n"
+            "  「1) clean.py：normalize_age(x: str) -> int：……；parse_date(s: str) -> str：……」\n"
+            "也就是：先点名文件（xxx.py），再逐个给函数名、参数类型、返回类型与一句行为要求。")))
+
+    return {"contracts": contracts, "requirement": requirement, "early": None}
+
+
+def _night_contract_hard_conflict(ws: Path, requirement: str, contracts: dict, cc: dict, *,
+                                  use_remote: bool, pol, t0: float, emit=None) -> dict:
+    """契约自相矛盾时的处理（2026-12-03，I3 第五步）。
+
+    为什么搬出来：这段 57 行原来长在 _night_inner 主干中间，里面有两条
+    "拒绝开跑"的路径（矛盾要甲方拍板 / 改完仍矛盾），主干读者要读完才知道
+    后面是什么。搬出来后，主干只剩一行调用。
+
+    返回 {"contracts":…, "requirement":…, "cc":…, "early": NightResult|None}
+    —— early 非空 = **收工**。行为**逐字不变**。
+    """
+
+    def _stop(res) -> dict:
+        """提前收工：把结果与当前状态一起交回调用方。"""
+        return {"contracts": contracts, "requirement": requirement, "cc": cc, "early": res}
+
+    if cc["hard"]:
+        detail = contractcheck.render(cc)
+        if emit:
+            emit("contract_check", {"ok": False, "hard": cc["hard"][:4], "advisory": cc["advisory"][:2]})
+        # 两条示例互相打架（同一组参数两个期望值）= 甲方要的答案只有一个，系统**不许替他选**。
+        # 实测（实验台 contradictory）：让它"修契约"的结果是删掉一条继续跑，最后还报
+        # "验收 1/1 通过" —— 花钱追了个错答案。这类只允许拒绝并要求澄清。
+        _unfix = contractcheck.unfixable(cc["hard"])
+        if _unfix:
+            reason = ("契约里有需要甲方拍板的矛盾，未开始写代码：\n- "
+                      + "\n- ".join(_unfix[:4])
+                      + "\n这两条不可能同时成立，删哪条都是替甲方做决定；"
+                        "请改成你真正想要的那一条（并删掉另一条），再跑一次。")
+            state = iterate.inspect(ws, contracts) if contracts else {}
+            try:
+                write_delivery(ws, requirement, state, [], reason, 0.0)
+            except Exception:                       # noqa: BLE001
+                pass
+            if emit:
+                emit("stop", {"round": 0, "reason": reason, "verified": 0})
+            return _stop(NightResult(False, rounds=[], reason=reason,
+                               spent_s=round(time.time() - t0, 1)))
+        if use_remote and _remote_available() and pol.plan_authority == "remote":
+            from . import contractgen as _cg
+            _before = list(cc["hard"])
+            retry = _cg.synthesize(
+                requirement + "\n\n【上一版契约自相矛盾，必须改掉】\n" + detail, task_id="contract")
+            if retry.get("ok"):
+                cc2 = contractcheck.check(retry["contracts"])
+                if not cc2["hard"]:
+                    contracts = retry["contracts"]
+                    requirement = retry["text"] + "\n\n【甲方原始需求】\n" + requirement
+                    cc = cc2
+                    if emit:
+                        # 自动改契约必须留痕：改了哪几条要写清楚，不能悄悄替甲方改需求
+                        emit("contract_check", {"phase": "fixed", "by": retry.get("by"),
+                                                "fixed_items": [str(x)[:120] for x in _before[:4]]})
+                        try:
+                            _log_contract_fix(ws, _before)
+                        except Exception:           # noqa: BLE001
+                            pass
+        if cc["hard"]:
+            # 仍然矛盾 → 不写代码，如实记进交付报告（省下整夜无效救援）
+            reason = ("契约自相矛盾，未开始写代码（避免追错答案）：\n- "
+                      + "\n- ".join(cc["hard"][:6]))
+            state = iterate.inspect(ws, contracts) if contracts else {}
+            try:
+                write_delivery(ws, requirement, state, [], reason, 0.0)
+            except Exception:                       # noqa: BLE001
+                pass
+            return _stop(NightResult(False, rounds=[], reason=reason,
+                               verified=sum(s.get("verified", 0) for s in state.values()),
+                               total=sum(s.get("funcs", 0) for s in state.values()),
+                               spent_s=round(time.time() - t0, 1)))
+    elif emit:
+        emit("contract_check", {"ok": True,
+                                "advisory": cc["advisory"][:3]})
+
+    return {"contracts": contracts, "requirement": requirement, "cc": cc, "early": None}
 
 
 def _night_inner(repo: Path, requirement: str, model: str,
@@ -1700,113 +2063,12 @@ def _night_inner(repo: Path, requirement: str, model: str,
                                        "（只是文件名清单，还不是契约）→ 交给远端合成契约"})
         contracts = {}
     if not contracts:
-        # 夜班要"机械判据"，就得先有**结构化契约**。但甲方提的需求常常是自然语言
-        # （实测："写一个计算器，支持加减乘除、根号、求导、不定积分" → 解析不出任何模块）。
-        # 造物模式的契约本来就该由系统内部搞定：先试确定性兜底，再让远端把需求翻译成契约。
-        fallback = _single_module_fallback(requirement)
-        if fallback:
-            contracts = fallback
-            if emit:
-                emit("notice", {"message": "需求里没有清晰的模块结构，已按单模块兜底解析："
-                                           + ", ".join(sorted(contracts))})
-        elif use_remote and _remote_available() and pol.plan_authority == "remote":
-            from . import contractgen
-            if emit:
-                emit("contract_synth", {"phase": "start", "requirement": requirement[:200]})
-                # 规格的档位/思考/歧义策略单独记一条事件（不动上面那条已裁决的展示字段）
-                emit("spec_policy", {"tier": pol.spec_tier, "thinking": pol.spec_thinking,
-                                     "ambiguity": pol.ambiguity,
-                                     "why": "规格是全链最高杠杆的一步：用最强档+思考产出，"
-                                            "之后每个模块都照它做"})
-            # 规格优先：造物模式用**最强档 + 思考开**产出规格（这是全链最高杠杆的一步）；
-            # 精修模式走阶梯默认，且歧义会停下来问人而不是自己拍板。
-            # 一轮写多少**不是常数 16**：按这一档的输出配额、依赖数、近期一次通过率算（core/dosing）。
-            from . import dosing as _dosing
-            _spec_step = None
-            try:
-                _idx = settings_store.strongest_step_index() \
-                    if pol.spec_tier == "strongest" else 0
-                _spec_step = settings_store.ladder_step(_idx)
-            except Exception:                    # noqa: BLE001
-                _spec_step = None
-            _budget = _dosing.context_for(ws, _spec_step)
-            if emit:
-                _n, _why = _dosing.suggest_max_funcs(**_budget)
-                emit("dosing", {"round_allowance": _n, "why": _why,
-                                "capacity_tokens": _budget["capacity"],
-                                "first_pass": _budget["first_pass"]})
-            gen = contractgen.load_or_synthesize(
-                ws, requirement,
-                step_index="strongest" if pol.spec_tier == "strongest" else None,
-                thinking=pol.spec_thinking, ambiguity=pol.ambiguity, budget=_budget)
-            if gen.get("need_human"):
-                # 规格歧义 → 问人。**先等一会儿**（2026-11-24 改）：
-                #
-                # 原来 questions.ask(wait_s=0) 登记完就返回，夜班直接收工等人。
-                # 但 ask() 本来就支持 wait_s：等到答案就继续跑，等不到再收工。
-                # 加这个等待，把"跑一半停下"变成"能自助解决一部分"。
-                #
-                # 默认等 180 秒（可配 SIXCODER_ASK_WAIT_S，设 0 恢复旧行为）：
-                #   · 人在电脑前 -> 前端 /v1/questions 能看到，答完立刻继续
-                #   · 半夜无人 -> 等 3 分钟没答就按老逻辑收工，不浪费整夜
-                try:
-                    import os as _os
-                    _wait = float(_os.environ.get("SIXCODER_ASK_WAIT_S", "180") or 0)
-                except Exception:                    # noqa: BLE001
-                    _wait = 180.0
-                _answered = None
-                try:
-                    from . import questions as _qs
-                    _r = _qs.ask(ws, gen.get("question") or "规格有歧义", gen.get("options"),
-                                 gen.get("why") or "", emit=emit, wait_s=_wait)
-                    if _r.get("ok") and _r.get("answer"):
-                        _answered = str(_r["answer"])
-                except Exception:                    # noqa: BLE001
-                    pass
-                if _answered:
-                    # 人在等待窗口内答了 -> 把答案当补充需求，重新合成契约
-                    if emit:
-                        # 400 是 emit 给前端的展示截断：只决定界面里显示多长，
-                        # 完整答复已拼进 requirement 继续跑（下面 _req2 用全文）。
-                        # 判据读的是文件，不读这个字段 —— 属展示类，不是硬限制。
-                        emit("question_answered", {"answer": _answered[:400]})
-                    _req2 = (str(requirement)
-                             + "\n\n【人类就歧义的答复】\n" + _answered)
-                    gen = contractgen.load_or_synthesize(
-                        ws, _req2,
-                        step_index="strongest" if pol.spec_tier == "strongest" else None,
-                        thinking=pol.spec_thinking, ambiguity=pol.ambiguity,
-                        budget=_budget)
-                    if gen.get("need_human"):
-                        # 答了还是不够清楚 -> 照样收工（不无限追问）
-                        return NightResult(False, spent_s=round(time.time() - t0, 1),
-                                           reason=("答复后歧义仍在，已停下等人拍板：\n- "
-                                                   + (gen.get("question") or "")))
-                    # 歧义已解决 -> 回落下面 gen.get("ok") 的正常分支
-                else:
-                    # 没等到答案（或 SIXCODER_ASK_WAIT_S=0）-> 按老逻辑收工
-                    return NightResult(False, spent_s=round(time.time() - t0, 1), reason=(
-                        "规格有歧义，已停下等人拍板（不会猜着往下写）：\n- "
-                        + (gen.get("question") or "")
-                        + (f"\n可选：{' / '.join(gen.get('options') or [])}"
-                           if gen.get("options") else "")))
-            if gen.get("ok"):
-                contracts = gen["contracts"]
-                # 后续所有提示词都用"翻译出来的契约"作为需求原文，语义不会跑偏
-                requirement = gen["text"] + "\n\n【甲方原始需求】\n" + requirement
-                if emit:
-                    emit("contract_synth", {"phase": "done", "by": gen.get("by"),
-                                            "modules": sorted(contracts),
-                                            "text": gen["text"][:1200]})
-            else:
-                return NightResult(False, spent_s=round(time.time() - t0, 1), reason=(
-                    "远端也翻译不出可机判的契约：\n- " + "\n- ".join(gen.get("problems") or [])
-                    + "\n可以改写成「1) 文件名.py：函数名(参数: 类型) -> 返回类型：一句行为 + 一条示例」。"))
-        else:
-            return NightResult(False, spent_s=round(time.time() - t0, 1), reason=(
-                "需求里没有解析出模块契约（当前模式下不会让远端替你翻译）。请按这个格式写：\n"
-                "  「1) clean.py：normalize_age(x: str) -> int：……；parse_date(s: str) -> str：……」\n"
-                "也就是：先点名文件（xxx.py），再逐个给函数名、参数类型、返回类型与一句行为要求。"))
+        _boot = _night_bootstrap_contracts(ws, requirement, use_remote=use_remote,
+                                          pol=pol, t0=t0, emit=emit)
+        contracts = _boot["contracts"]
+        requirement = _boot["requirement"]
+        if _boot["early"] is not None:
+            return _boot["early"]
     # 兜底：走到这里契约必须**真的有函数**。否则立刻如实失败 ——
     # 绝不许拿着一堆空模块跑完 0/0（实测踩过：66 秒花 4 次调用、产出 0 行）。
     if _contract_func_count(contracts) == 0:
@@ -1896,63 +2158,13 @@ def _night_inner(repo: Path, requirement: str, model: str,
     # ---- 契约自查（先判示例对不对，别让远端去追一个错的答案）----
     from . import contractcheck
     cc = contractcheck.check(contracts)
-    if cc["hard"]:
-        detail = contractcheck.render(cc)
-        if emit:
-            emit("contract_check", {"ok": False, "hard": cc["hard"][:4], "advisory": cc["advisory"][:2]})
-        # 两条示例互相打架（同一组参数两个期望值）= 甲方要的答案只有一个，系统**不许替他选**。
-        # 实测（实验台 contradictory）：让它"修契约"的结果是删掉一条继续跑，最后还报
-        # "验收 1/1 通过" —— 花钱追了个错答案。这类只允许拒绝并要求澄清。
-        _unfix = contractcheck.unfixable(cc["hard"])
-        if _unfix:
-            reason = ("契约里有需要甲方拍板的矛盾，未开始写代码：\n- "
-                      + "\n- ".join(_unfix[:4])
-                      + "\n这两条不可能同时成立，删哪条都是替甲方做决定；"
-                        "请改成你真正想要的那一条（并删掉另一条），再跑一次。")
-            state = iterate.inspect(ws, contracts) if contracts else {}
-            try:
-                write_delivery(ws, requirement, state, [], reason, 0.0)
-            except Exception:                       # noqa: BLE001
-                pass
-            if emit:
-                emit("stop", {"round": 0, "reason": reason, "verified": 0})
-            return NightResult(False, rounds=[], reason=reason,
-                               spent_s=round(time.time() - t0, 1))
-        if use_remote and _remote_available() and pol.plan_authority == "remote":
-            from . import contractgen as _cg
-            _before = list(cc["hard"])
-            retry = _cg.synthesize(
-                requirement + "\n\n【上一版契约自相矛盾，必须改掉】\n" + detail, task_id="contract")
-            if retry.get("ok"):
-                cc2 = contractcheck.check(retry["contracts"])
-                if not cc2["hard"]:
-                    contracts = retry["contracts"]
-                    requirement = retry["text"] + "\n\n【甲方原始需求】\n" + requirement
-                    cc = cc2
-                    if emit:
-                        # 自动改契约必须留痕：改了哪几条要写清楚，不能悄悄替甲方改需求
-                        emit("contract_check", {"phase": "fixed", "by": retry.get("by"),
-                                                "fixed_items": [str(x)[:120] for x in _before[:4]]})
-                        try:
-                            _log_contract_fix(ws, _before)
-                        except Exception:           # noqa: BLE001
-                            pass
-        if cc["hard"]:
-            # 仍然矛盾 → 不写代码，如实记进交付报告（省下整夜无效救援）
-            reason = ("契约自相矛盾，未开始写代码（避免追错答案）：\n- "
-                      + "\n- ".join(cc["hard"][:6]))
-            state = iterate.inspect(ws, contracts) if contracts else {}
-            try:
-                write_delivery(ws, requirement, state, [], reason, 0.0)
-            except Exception:                       # noqa: BLE001
-                pass
-            return NightResult(False, rounds=[], reason=reason,
-                               verified=sum(s.get("verified", 0) for s in state.values()),
-                               total=sum(s.get("funcs", 0) for s in state.values()),
-                               spent_s=round(time.time() - t0, 1))
-    elif emit:
-        emit("contract_check", {"ok": True,
-                                "advisory": cc["advisory"][:3]})
+    _ccr = _night_contract_hard_conflict(ws, requirement, contracts, cc,
+                                        use_remote=use_remote, pol=pol, t0=t0, emit=emit)
+    contracts = _ccr["contracts"]
+    requirement = _ccr["requirement"]
+    cc = _ccr["cc"]
+    if _ccr["early"] is not None:
+        return _ccr["early"]
     iterate.ensure_scaffold(ws, contracts)
     task_id = f"night-{int(time.time())}"
 
