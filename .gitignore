@@ -189,3 +189,6 @@ projects/*
 /shell/build/*.rtf
 /shell/build/*.txt
 /shell/build/*.png
+
+# 运行时缓存（pip 镜像测速排名，每次探测都重写；不该入库）
+prototype/data/tool_lib/_env/.mirror_rank.json
