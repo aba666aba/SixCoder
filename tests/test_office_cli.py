@@ -22,6 +22,8 @@ import os
 import subprocess
 import sys
 import tempfile
+
+import pytest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +66,7 @@ def test_skeleton_help_runs():
 
 def test_real_xlsx_command_end_to_end():
     """真跑：造 xlsx -> 命令处理 -> **读回产物断言内容**。"""
+    pytest.importorskip("openpyxl", reason="可选重依赖 openpyxl 未安装（Office 生态包联测，跳过不影响主流程）")
     ws = Path(tempfile.mkdtemp(prefix="offe2e-"))
     ecosystem.apply_templates("office_cli", ws)
 

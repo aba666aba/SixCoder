@@ -16,8 +16,15 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "prototype"))
+
+# cv2（opencv）是**可选重依赖**，不在 requirements.txt 里 —— 没装就整文件静默跳过，
+# 与本文件头声明的「不可用时静默跳过，绝不影响主流程」一致（2026-12-03：
+# 换机器跑出 6 个 ModuleNotFoundError 假红，守卫补齐）。
+pytest.importorskip("cv2", reason="可选重依赖 opencv 未安装（C 层兜底测试，跳过不影响主流程）")
 
 from core import visual_llm   # noqa: E402
 
