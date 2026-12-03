@@ -104,6 +104,73 @@ jobs:
           raise SystemExit(0 if r.ok else 1)
           PY
 
+  lint-budget:
+    name: lint 豁免预算（BLE001 不得增加）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # 评审 2026-12-03：「先冻结现状，再逐步削减」——
+      # BLE001 / noqa / 裸 pass 三项不得增加，裸 pass 必须写明「兜底：」理由。
+      # 为什么放 CI：本地自检网（prototype/checks/）不入库，靠人记得跑；
+      # 这种门禁必须长在流水线上，否则三个月后又涨回去。
+      - name: lint 豁免预算门禁
+        run: python prototype/tools/lint_budget.py
+
+  referee-gate:
+    name: 裁判门禁（退出码语义）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: prototype/requirements.txt
+      - name: 安装依赖
+        run: python -m pip install -r prototype/requirements.txt
+      # 裁判的退出码：0=全过 / 1=真失败 / 2=**有测不了** / 3=用法错误。
+      # CI 里最容易犯的错是「非零就红」——但 2 和 1 不是一回事：
+      # 把 2 当绿 → 「测不了」被悄悄吞掉（正是"报告不说谎"要防的事）；
+      # 把 2 当普通红 → CI 永远红，大家就学会忽略它。
+      # 所以这里用**语义自检**钉住映射：2 必须被如实转达，不能变成 0。
+      - name: 裁判退出码语义自检（0/1/2 映射）
+        run: python prototype/tools/referee_gate.py --self-test
+      # 裁判跑 SixCoder 自己：最有说服力的 demo，也是最容易自己打自己脸的检查。
+      # 这一步**不作为合并门槛**（自己的仓库缺探针/工具链时会是 exit 2），
+      # 但报告要公开：结论写进 job summary，**2 明确标注为「测不了 ≠ 绿」**。
+      - name: 裁判跑 SixCoder 自己（信息性，结论进 summary）
+        continue-on-error: true
+        run: |
+          set +e
+          python prototype/referee.py . --paths prototype/referee.py,prototype/core/judges.py,prototype/core/gates.py --json > referee-self.json 2> referee-self.err
+          code=$?
+          echo "裁判退出码 = $code（0=全过 / 1=真失败 / 2=有测不了 → 按规矩**不算绿**）" >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          p = pathlib.Path("referee-self.json")
+          if p.is_file():
+              try:
+                  d = json.loads(p.read_text(encoding="utf-8")[p.read_text(encoding="utf-8").find("{"):])
+                  print("计数：", d.get("counts"), "| 结论：", d.get("verdict"))
+                  for r in (d.get("results") or []):
+                      if r.get("status") != "pass":
+                          print(f"  [{r.get('status')}] {str(r.get('detail'))[:120]}")
+              except Exception as e:
+                  print("（报告解析失败：", e, "）")
+          PY
+          exit 0
+      - name: 上传裁判报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: referee-self-report
+          path: |
+            referee-self.json
+            referee-self.err
+
   web:
     name: 前端构建
     runs-on: ubuntu-latest
