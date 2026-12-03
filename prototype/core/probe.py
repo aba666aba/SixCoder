@@ -167,6 +167,7 @@ if _varfile:
         with open(_varfile, encoding="utf-8") as _f:
             VAR.update(json.load(_f))
     except Exception:
+        # 兜底：变量文件读不出来就从空变量开始（首轮常见）
         pass
 
 
@@ -348,6 +349,7 @@ for i, st in enumerate(steps, 1):
             try:
                 trace[-1].setdefault("save_fallback", []).append(str(name))
             except Exception:
+                # 兜底：连 trace 都写不进去时无处可记（外层已有兜底证据）
                 pass
         VAR[str(name)] = val
     want = st.get("expect_status")
@@ -524,6 +526,7 @@ if _phase == 1 and _varfile:
         with open(_varfile, "w", encoding="utf-8") as _f:
             json.dump({k: v for k, v in VAR.items()}, _f, ensure_ascii=False)
     except Exception:
+        # 兜底：变量落盘失败不影响本次探针结论
         pass
 # §20.5 B 档落点 2：前后端契约共享 —— 后端必须把契约声明的接口**如实暴露**在
 # OpenAPI 里（前端按契约生成调用/类型，接口不在 openapi.json = 前端调不到）。

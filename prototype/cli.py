@@ -32,6 +32,7 @@ for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
     except Exception:
+        # 兜底：老终端不支持 reconfigure，输出照旧
         pass
 
 from core import agent, db, gitops, ollama, permissions, probe, recon, review as review_mod, tools  # noqa: E402
@@ -186,6 +187,7 @@ def cmd_run(args) -> None:
         try:
             audit.update(json.loads(rows[0]["audit_json"]))
         except Exception:
+            # 兜底：解析失败就保留原样（不补字段）
             pass
     print(f"\n■ 结果 state={state}")
     print(f"  节点 {audit['nodes_ok']}/{audit['nodes_total']}   通过证据 {audit['passed']}   闸门失败 {audit['gates_failed']}/{audit['gates_total']}")

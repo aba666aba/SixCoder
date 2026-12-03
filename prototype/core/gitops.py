@@ -32,6 +32,7 @@ def _audit(ws: Path, action: str, detail: str, ok: bool = True) -> None:
         with sb.audit_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:
+        # 兜底：审计写不进去也不能阻断人类通道
         pass
 
 

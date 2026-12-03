@@ -45,6 +45,7 @@ def normalize_literal(raw: str) -> str:
         ast.literal_eval(s)
         return s
     except Exception:
+        # 兜底：不是合法字面量就按下面的字符串规则解析
         pass
     if re.match(r"^[\w./\\\-:@+]+$", s):        # 裸 token → 当字符串
         return repr(s)

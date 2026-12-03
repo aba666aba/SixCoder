@@ -50,6 +50,7 @@ class Emitter:
             try:
                 fn({"kind": kind, "payload": payload, "ts": db.now()})
             except Exception:
+                # 兜底：监听器是旁路，一个抛错不该中断事件派发
                 pass
 
 
@@ -1454,6 +1455,7 @@ def _gate_node(ws: Path, node: dict, changed: dict[str, tuple[str, str]],
                                 if (tuple(_e.args), _e.expect) not in _have:
                                     _mine.examples.append(_e)
             except Exception:
+                # 兜底：合并示例只是补充，失败不阻断体检
                 pass
             checks = props_mod.from_contract(_c)
         except Exception:
@@ -1467,6 +1469,7 @@ def _gate_node(ws: Path, node: dict, changed: dict[str, tuple[str, str]],
                 _excl = {m.group(1) for m in _re.finditer(
                     r"([A-Za-z_]\w{2,})\s*\([^)]*\)[^。\n]{0,12}?(?:应|必须|需要)?\s*抛", req_text)}
             except Exception:
+                # 兜底：关键词提取失败就不排除任何符号，按原样继续
                 pass
             if attempt >= 2:      # 阶段化：探索期不跑，避免开工即死
                 checks = checks + props_mod.typed_checks(_src, exclude=_excl)

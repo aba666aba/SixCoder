@@ -59,6 +59,7 @@ def _cmp(got, want, desc):
             got = json.loads(_b.decode("utf-8", "replace")
                              if isinstance(_b, (bytes, bytearray)) else _b)
         except Exception:
+            # 兜底：不是合法 JSON 就原样比较（该红还是红）
             pass
     _ok = got == want
     _d = f"{desc}: 得到 {got!r}，应为 {want!r}"

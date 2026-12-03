@@ -131,6 +131,7 @@ finally:
     try:
         srv.shutdown()
     except Exception:
+        # 兜底：服务已停，shutdown 再失败也不影响结论
         pass
 done()
 '''

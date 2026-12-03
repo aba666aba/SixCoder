@@ -134,6 +134,7 @@ def on_rollback(ws, regressed: list[str], files: list[str], round_no: int,
             emit("deadlock_wake", {"caps": repeat, "round": round_no,
                                    "note": "同一批能力再次被回滚 → 唤醒审核者协商"})
         except Exception:
+            # 兜底：事件派发失败不影响死局协商本身
             pass
     decision = negotiate(ws, emit=emit)
     return {"woke": True, "repeat": repeat, "decision": decision}
@@ -176,6 +177,7 @@ def on_oscillation(ws, round_no: int, detail: str, caps: list[str] | None = None
                                    "caps": st["caps"],
                                    "note": "打法用完仍无净效果 → 死局协商（三方裁决是否解锁重试）"})
         except Exception:
+            # 兜底：同上——协商结论已落盘
             pass
     try:
         decision = negotiate(ws, emit=emit)
@@ -909,6 +911,7 @@ def negotiate(ws, emit=None) -> dict:
                                    "judge_fixed": out.get("judge_fixed", 0),
                                    "caps": st.get("caps") or []})
         except Exception:
+            # 兜底：同上——投票结果已落盘
             pass
     return out
 
@@ -1013,5 +1016,6 @@ def on_round_result(ws, round_no: int, regressed: list[str], green: list[str],
             emit("deadlock_review", {"votes": votes, "resolved": resolved,
                                      "caps": scoped})
         except Exception:
+            # 兜底：同上——复核结果已落盘
             pass
     return out

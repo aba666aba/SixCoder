@@ -124,6 +124,7 @@ def _contract_params(contract: str) -> dict[str, list[str]]:
         if got:
             return got
     except Exception:
+        # 兜底：结构化解析失败就回退正则版（下面还有一层）
         pass
     """从契约文本抽 `name(a, b)` 的参数名（只做兜底，不做类型推断）。"""
     out: dict[str, list[str]] = {}

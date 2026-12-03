@@ -231,6 +231,7 @@ class Sandbox:
                 try:
                     out.append(json.loads(line))
                 except Exception:
+                    # 兜底：坏行跳过（审计文件被改坏时不该整个读不了）
                     pass
         return out
 
@@ -283,6 +284,7 @@ class Sandbox:
             with self.audit_file.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except Exception:
+            # 兜底：写不了审计不能阻断被审计的操作
             pass
 
     def describe(self) -> dict:

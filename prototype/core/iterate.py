@@ -512,6 +512,7 @@ def inspect(ws: Path, contracts: dict[str, contract_mod.Contract],
             if not qm.ok:
                 fails.append(qm.detail)
         except Exception:
+            # 兜底：质量闸门算不了就少一道闸，不让整轮崩
             pass
         # 字段名幻觉：函数里下标的键必须是契约知道的键（实测 row['domain'] 这类必错）。
         # 只扫本契约签名表内的函数：文件里的历史函数不在本轮契约，它们用的键不在

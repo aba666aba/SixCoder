@@ -499,6 +499,7 @@ try:
     if _static_dir.is_dir():
         app.mount("/static", _StaticFiles(directory=str(_static_dir)), name="static")
 except Exception:
+    # 兜底：没有 static 目录时零影响，挂不上不影响服务
     pass
 
 # 引擎按蓝图填的模块清单；还没写出来的模块自动跳过（不影响已通过的能力）
