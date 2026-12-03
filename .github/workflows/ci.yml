@@ -82,6 +82,10 @@ jobs:
       # 2026-12-03 补：之前 CI 只跑编译与依赖卫生，160+ 个 pytest 用例只在本地跑 ——
       # 意味着"夜班主路径重构"这类改动的安全网（tests/test_night_char.py 特性化 +
       # tests/test_night_snapshot.py 行为快照）根本不在流水线上。拆函数必须靠它兜底。
+      # playwright 的 pip 包不含浏览器二进制 —— 不装，交互/录屏用例会全红。
+      # 装了 chromium（Linux 还需要系统依赖），让 tests/test_interaction.py 真跑。
+      - name: 安装浏览器（playwright chromium）
+        run: python -m playwright install --with-deps chromium
       - name: 单元测试（pytest）
         run: python -m pytest tests/ -q
 

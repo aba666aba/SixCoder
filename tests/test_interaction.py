@@ -40,6 +40,26 @@ from core import browser   # noqa: E402
 pytest.importorskip("playwright")
 
 
+def _browser_missing() -> bool:
+    """playwright 的 pip 包**不含浏览器二进制** —— 没 `playwright install` 就起不来。
+
+    CI 上首次暴露（2026-12-03：pytest 进流水线后，runner 没有浏览器 → 8 个用例全红）。
+    处理：CI 里真装浏览器（让测试真跑），本地没装就整份跳过（不假装通过）。
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            exe = Path(p.chromium.executable_path)
+            return not exe.exists()
+    except Exception:                                  # noqa: BLE001
+        return True
+
+
+if _browser_missing():
+    pytest.skip("playwright 浏览器未安装（playwright install chromium）",
+                allow_module_level=True)
+
+
 PAGE = """<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
 <title>交互测试</title><style>
 body { margin:0; background:#fff; font-family:sans-serif; }

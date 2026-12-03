@@ -1006,9 +1006,18 @@ def _pip_audit(ws: Path) -> list[str]:
     if not _pip_audit_available():
         return []
     import json as _json
+    # 审**项目声明的清单**，不是当前环境（2026-12-03 修）：
+    # pip-audit 默认审整个已装环境，CI runner 自带的 pip/setuptools 等
+    # 会被算进来 → "2 vulnerabilities" 来自 runner 的工具链，与项目无关（假红）。
+    # 闸门要回答的是"我声明的这些依赖有没有已知漏洞"。
+    args = [sys.executable, "-m", "pip_audit", "-f", "json", "--progress-spinner", "off"]
+    for name in ("requirements.txt", "requirements-dev.txt"):
+        if (Path(ws) / name).is_file():
+            args += ["-r", str(Path(ws) / name)]
+    if len(args) == 6:                      # 只有基础参数 = 没有任何清单可审
+        return []
     try:
-        proc = subprocess.run([sys.executable, "-m", "pip_audit", "-f", "json",
-                               "--progress-spinner", "off"], cwd=str(ws),
+        proc = subprocess.run(args, cwd=str(ws),
                               capture_output=True, text=True, timeout=180,
                               encoding="utf-8", errors="replace")
     except Exception:                                    # noqa: BLE001

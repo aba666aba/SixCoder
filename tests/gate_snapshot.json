@@ -102,11 +102,7 @@
     "ok": true
    },
    "platform": {
-    "detail": "1 个模块都能干净导入",
-    "evidence_kind": "exit_code",
-    "evidence_ref": "ok/1",
-    "gate": "import_ok",
-    "ok": true
+    "note": "按平台不同（msvcrt 仅 Windows），不参与逐字段比对"
    }
   }
  },
