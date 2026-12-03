@@ -17,9 +17,10 @@ SixCoder/
 ├─ prototype/                ★ 产品本体（FastAPI 后端 + Vue 前端）
 │  ├─ server.py              HTTP 入口（含 /v1/settings/remote、/v1/night/* 等）
 │  ├─ cli.py                 命令行入口（night / run / remote / plan / clean ...）
+│  ├─ referee.py             ★ 外部裁判位（2026-12-03）：判定权外置。三档诚实口径（pass/fail/untestable）+ 临时副本只读 + --locate 证据定位 + --repair 判+自修闭环（复用 selfcheck_loop 通道，远端自跑自改自补测试，judge 判定）
 │  ├─ iterate_cli.py         迭代驱动器（工作单模式，工程式推进）
-│  ├─ core/                  引擎（100+ 模块，唯一实现处）
-│  ├─ checks/                自检脚本（python checks/run_all.py 一次全跑，227 个）
+│  ├─ core/                  引擎（169 个模块，唯一实现处）
+│  ├─ checks/                自检脚本（python checks/run_all.py 一次全跑，230 个 check_*.py，229 个执行）
 │  ├─ tools/                 引擎工具 + 运维脚本（看门狗、巡检、诊断）
 │  ├─ web/                   前端（Vue3 + Vite，构建产物在 web/dist）
 │  ├─ data/                  运行期数据（settings.json / capability.json / proto.db，均不入库）
@@ -59,7 +60,7 @@ SixCoder/
 | 远端与档位 | `remote.py` / `remotetools.py` / `effort.py` / `capability.py` | 请求体与用量、**原生工具循环**、**思考档位路由**、**模型能力表与工具通路降级** |
 | | `toolschema.py` / `llm_cache.py` / `tokens.py` / `model.py` / `remotemodel.py` | 工具 schema、响应缓存、token 口径、模型档案 |
 | 决策与调度 | `decision.py` / `strategy.py` / `policy.py` / `oscillation.py` / `rot.py` | 失败分类与动作、策略阶梯、协作策略、振荡检测、模块轮转 |
-| | `priority.py` | **写码优先级（核心优先 · 只算不接）**：按能力依赖图排模块 |
+| | `priority.py` | **写码优先级（核心优先 · 已接入派单）**：按能力依赖图排模块（2026-12-03 核实：`company.py:2752-2763/3918-3922` 已接 `rank`/`mark_served`；文件头 docstring 仍写"只算不接"待更新） |
 | 账本与预算 | `coverage.py` / `budget.py` / `budget_estimate.py` / `calibration.py` / `debt.py` / `known_gap.py` | 覆盖账本、预算闸门、**两步法估算**、档位校准、临时方案台账、**已知缺口台账（只记录不降权）** |
 | | `project.py` / `regression.py` / `selfcheck_loop.py` / `workorder.py` | 项目地图与冻结、回归库、自检回路、工作单模型 |
 | 架构与治理 | `arch.py` / `architecture` 系 / `governance.py` / `constitution.py` / `doctor.py` | 架构健康、依赖方向、治理文件、宪法、巡检 |
@@ -68,13 +69,13 @@ SixCoder/
 | 基础设施 | `db.py` / `settings_store.py` / `vcs.py` / `gitops.py` / `isolate.py` / `sandbox.py` | 存储、设置、版本控制（只 add+commit）、隔离层、沙箱 |
 | 入口与杂项 | `entrypoint.py` / `demo.py` / `docs.py` / `recon.py` / `extpoints.py` / `questions.py` / `ask.py` | 统一入口、演示、文档生成、诊断、扩展点、提问 |
 
-> 完整清单以 `ls prototype/core/*.py` 为准（100+ 个，新增模块都会在 `开发文档.md` §9 的变更记录里留痕）。
+> 完整清单以 `ls prototype/core/*.py` 为准（169 个非 `__init__.py` 模块，2026-12-03 核实；新增模块都会在 `开发文档.md` §9 的变更记录里留痕）。
 
 ## 常用命令
 
 ```powershell
 cd SixCoder\prototype
-python checks\run_all.py                       # 全部自检（227 项，PowerShell 通道跑）
+python checks\run_all.py                       # 全部自检（230 个 check_*.py，229 项执行，PowerShell 通道跑）
 python cli.py night --repo <dir> --goal "目标" --estimate   # 两步法第一步：只估算花费
 python cli.py night --repo <dir> --goal-file <需求.md>      # 正式开工（续跑）
 python cli.py plan show / plan slices          # 看蓝图 / 切片
@@ -108,7 +109,7 @@ python server.py --port 8760                   # 起后端（开发态；用户�
   可复用的部分**只保留知识与设计契约**（`docs/15`、`docs/18`）。
 - **用户入口只有一个 EXE**：`start.bat` / `start.ps1` / `stop.bat` / `stop.ps1` / `START_NIGHT.bat` / `STOP_NIGHT.bat`
   已全部删除（2026-11-20），功能搬进界面与 `server.py` 接口；打包脚本也从 ps1 收成 Python。
-- 自检脚本集中到 `prototype/checks/`，统一入口 `run_all.py`（227 个，可任意 cwd 运行）。
+- 自检脚本集中到 `prototype/checks/`，统一入口 `run_all.py`（229 个 `check_*.py`，228 个执行，可任意 cwd 运行）。
 - 运行期产物（`workspaces/`、`*.db`、`_logs/`、`node_modules/`、`dist/`）全部 gitignore，
   并把 `settings.json`（含明文 Key）与 `capability.json`（本地模型能力记忆）移出索引；
   `tools/git-hooks/pre-push` 负责拦住复发。
