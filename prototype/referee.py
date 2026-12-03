@@ -18,8 +18,6 @@ Claude 说"测试通过了"是它自己说的；这里的每条判据都真跑�
 
 ## 铁律（和「报告不说谎」一致）
 
-## 铁律（和「报告不说谎」一致）
-
 1. **只读**：不写任何文件、不碰产物仓、不改 git。唯一例外是判据自己为了真跑而建的临时目录
    （由 `probe.py` 管理，跑完即清；裁判本体不写业务路径）。
 2. **三档口径**：`pass`（真跑过）/ `fail`（真失败）/ `untestable`（没配置 / 没判据 / 跑不起来）。
@@ -75,6 +73,38 @@ _UNTESTABLE_MARKERS = (
     "无法找到", "没有安装", "工具链", "未安装", "No module",
 )
 
+# 复制到隔离副本时跳过的目录/文件（运行期产物、第三方大目录、构建输出）。
+_COPY_SKIP = (
+    ".git", "node_modules", "__pycache__", ".venv", "venv", "*.pyc", "*.pyo",
+    "*.log", ".pytest_cache", ".mypy_cache", "dist", "dist-installer", "build",
+    "release", "target", "_sandbox", ".sixcoder", "*.egg-info",
+)
+_MAX_COPY_PATH = 180      # Windows 传统 MAX_PATH(260) 的安全余量
+
+
+def _copy_ignore(src: str, names: list[str]) -> set[str]:
+    """复制到隔离副本时的排除：**清单 + Windows 长路径保护**。
+
+    为什么要有长路径保护（实测 2026-12-03，裁判跑 SixCoder 自己时暴露）：
+    仓库里的 `dist-installer/`（解包后的安装产物）路径深到 300+ 字符，
+    copytree 直接报 WinError 206「文件名或扩展名太长」——**裁判连启动都失败**。
+    深路径在别的仓库同样常见（node_modules、构建产物、多层 target/），
+    所以除了清单再按长度兜一道：超长的直接不复制（判据只关心源码，缺了只会
+    如实记成"测不了"，不会伪装成通过）。
+    """
+    pat = shutil.ignore_patterns(*_COPY_SKIP)
+    drop = set(pat(src, names))
+    for n in names:
+        if n in drop:
+            continue
+        try:
+            if len(str(Path(src) / n)) > _MAX_COPY_PATH:
+                drop.add(n)
+        except OSError:
+            drop.add(n)
+    return drop
+
+
 
 def _classify(r: GateResult) -> str:
     """把 GateResult 归到三档之一。"""
@@ -121,12 +151,7 @@ def referee(ws: Path, stack: str | None = None, paths: list[str] | None = None,
     else:
         tmpdir = tempfile.TemporaryDirectory(prefix="sixcoder-referee-")
         ws = Path(tmpdir.name) / "workspace"
-        # 不复制运行期/第三方大目录
-        ignore = shutil.ignore_patterns(
-            ".git", "node_modules", "__pycache__", ".venv", "venv",
-            "*.pyc", ".pytest_cache", ".mypy_cache", "dist", "build",
-        )
-        shutil.copytree(source, ws, ignore=ignore)
+        shutil.copytree(source, ws, ignore=_copy_ignore)
     try:
         return _referee_inner(ws, source, stack, paths, timeout, test_timeout, in_place, t0)
     finally:
@@ -280,12 +305,7 @@ def repair_loop(source: Path, *, max_steps: int = 6, llm=None,
 
     tmp = tempfile.TemporaryDirectory(prefix="sixcoder-repair-")
     ws = Path(tmp.name) / "workspace"
-    ignore = shutil.ignore_patterns(
-        ".git", "node_modules", "__pycache__", ".venv", "venv", "*.pyc",
-        ".pytest_cache", ".mypy_cache", "dist", "build",
-    )
-    shutil.copytree(source, ws, ignore=ignore)
-
+    shutil.copytree(source, ws, ignore=_copy_ignore)
     # 可改文件 = 显式 paths，或全仓 .py
     rels = list(_files(ws, paths))
     allowed = rels[:SL.MAX_MODULES]

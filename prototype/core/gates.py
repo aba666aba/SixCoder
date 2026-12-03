@@ -377,6 +377,31 @@ def gate_signature(ws: Path, paths: list[str], contract: str) -> GateResult:
                       "；".join(problems[:3]), int((time.time() - t0) * 1000))
 
 
+def _declared_only_nodes(tree: ast.AST) -> set[int]:
+    """声明式存根（Protocol / ABC 的接口方法）——**不是"没实现"，是"声明了要实现"**。
+
+    实测 2026-12-03（裁判跑 SixCoder 自己时抓到的假阳性）：
+    `core/judges.py` 的 `class Judge(Protocol)` 里 `def check(...) -> GateResult: ...`
+    被桩闸门判成「只有常量表达式（疑似占位）」。Protocol 的 `...` 是 typing 的
+    声明写法，判错会让真仓库永久假红 —— **闸门一旦假红就没人信它了**。
+    """
+    out: set[int] = set()
+    for cls in ast.walk(tree):
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        bases = {ast.unparse(b) for b in cls.bases}
+        for kw in cls.keywords or []:
+            try:
+                bases.add(ast.unparse(kw.value))
+            except Exception:                                  # noqa: BLE001
+                pass
+        if any(b.split(".")[-1] in ("Protocol", "ABC") for b in bases):
+            for node in cls.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    out.add(id(node))
+    return out
+
+
 def _is_stub(fn: ast.AST) -> str:
     """判断函数体是不是"什么都没做"：`pass` / `...` / 只有 docstring / 只 raise NotImplementedError。
 
@@ -397,6 +422,10 @@ def _is_stub(fn: ast.AST) -> str:
         if isinstance(only, ast.Pass):
             return "只有 pass"
         if isinstance(only, ast.Expr) and isinstance(only.value, ast.Constant):
+            if only.value.value is Ellipsis:
+                # `...` 是 typing 的"未实现"声明写法（Protocol 惯用），
+                # 不是"只有常量表达式"那种说不清的占位。措辞要说准。
+                return "只有 ...（未实现）"
             return "只有常量表达式（疑似占位）"
         if isinstance(only, ast.Raise):
             exc = only.exc
@@ -437,12 +466,15 @@ def gate_stub(ws: Path, paths: list[str]) -> GateResult:
             tree = ast.parse(p.read_text(encoding="utf-8-sig", errors="replace"))
         except SyntaxError:
             continue
+        declared = _declared_only_nodes(tree)
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             if node.name.startswith("__") or any(_dec_name(d) in ("abstractmethod", "overload")
                                                 for d in node.decorator_list):
                 continue
+            if id(node) in declared:
+                continue          # Protocol/ABC 的接口声明，不是桩
             checked += 1
             why = _is_stub(node)
             if why:
