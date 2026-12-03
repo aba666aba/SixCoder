@@ -1,0 +1,82 @@
+{
+  "result": {
+    "result_fields": [
+      "delivery_path",
+      "modules",
+      "need_human",
+      "ok",
+      "reason",
+      "rounds",
+      "spent_s",
+      "total",
+      "verified"
+    ],
+    "ok": true,
+    "verified": 1,
+    "total": 1,
+    "rounds": 1,
+    "reason": "完成",
+    "delivery_exists": true
+  },
+  "report": {
+    "sections": [
+      "交付报告",
+      "规模与约束等级",
+      "模块状态",
+      "各模块写作成功率",
+      "进度曲线",
+      "未完成（下一夜建议从这里开始）",
+      "协作方式（这一夜是怎么跑完的）",
+      "工程环节自查",
+      "代码质量与证据强度",
+      "这份报告能证明什么、不能证明什么",
+      "如何验证我交付的东西",
+      "引擎根目录（安装版是 <安装目录>\\resources\\prototype；源码版是 <SixCoder>\\prototype）",
+      "独立验收（与引擎不共享代码，自己连库、自己断言）—— 这是**唯一**能推翻本报告的证据",
+      "追溯矩阵：需求条目 ↔ 判据 ↔ 证据",
+      "（安装版自带 Python，用 <安装目录>\\resources\\python\\python.exe 代替 python）",
+      "需求原文"
+    ]
+  },
+  "event_types": [
+    "emit:business_flow",
+    "emit:calibration",
+    "emit:ceiling",
+    "emit:contract_check",
+    "emit:debt",
+    "emit:doctor",
+    "emit:estimate",
+    "emit:flow_smoke",
+    "emit:governance",
+    "emit:lang_detect",
+    "emit:notice",
+    "emit:order_done",
+    "emit:project_map",
+    "emit:remote_model",
+    "emit:rot_scores",
+    "emit:round",
+    "emit:scale",
+    "emit:whole_brief",
+    "emit:whole_budget",
+    "emit:whole_done",
+    "emit:whole_nochange",
+    "emit:whole_reply",
+    "implement",
+    "plan",
+    "whole:repo"
+  ],
+  "event_order_first_12": [
+    "emit:scale",
+    "emit:lang_detect",
+    "emit:project_map",
+    "emit:estimate",
+    "plan",
+    "plan",
+    "emit:notice",
+    "emit:contract_check",
+    "emit:remote_model",
+    "emit:governance",
+    "emit:debt",
+    "emit:doctor"
+  ]
+}
