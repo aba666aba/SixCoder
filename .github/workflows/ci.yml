@@ -78,6 +78,13 @@ jobs:
       - name: 语法编译（全仓 Python）
         run: python -m compileall -q prototype
 
+      # 单元测试（tests/ 是**入库**的，所以能进流水线）。
+      # 2026-12-03 补：之前 CI 只跑编译与依赖卫生，160+ 个 pytest 用例只在本地跑 ——
+      # 意味着"夜班主路径重构"这类改动的安全网（tests/test_night_char.py 特性化 +
+      # tests/test_night_snapshot.py 行为快照）根本不在流水线上。拆函数必须靠它兜底。
+      - name: 单元测试（pytest）
+        run: python -m pytest tests/ -q
+
       # 自检套件是**信息性**的：其中一部分判据依赖本机能力（编译器 / 本地模型 / 构建产物），
       # runner 上与开发机不完全一致，红了不等于产物有问题（详见 README「安装与首次运行」）。
       # 合并门槛放在 guards（密钥 / 索引 / 链接）与 web（前端能否构建）两格上。
