@@ -386,6 +386,189 @@ def _night_foreign(ws: Path, requirement: str, model: str, lang_info: dict,
                        total=len(results), modules=results)
 
 
+@dataclass
+class NightFinish:
+    """收尾阶段的显式状态（2026-12-03，I3 拆分第一步引入）。
+
+    为什么要有它：收尾这一段（能力上限台账 → 交付报告 → 追溯矩阵 → 结果构造 →
+    运行日志）原本长在 _night_inner 体内，靠 20 来个局部变量互相喂。抽成显式状态
+    之后，收尾可以被单独读、单独测、单独复用，而不用通读 1765 行。
+
+    字段全部是**收尾所需**，不多不少；每个字段的来源都写在调用处注释里。
+    """
+    ws: Path                       # 产物仓
+    requirement: str              # 甲方原始需求（报告与追溯矩阵要用）
+    contracts: dict                # 模块契约（追溯矩阵要用）
+    final: dict                    # 模块 → 验收状态（报告与 NightResult 要用）
+    hist: list                     # 每轮历史（报告要画曲线）
+    reason: str                    # 收工原因
+    elapsed: float                 # 已耗时秒（报告与 spent_s 要用）
+    abandoned: object              # 放弃的能力清单
+    remote_used: bool              # 本轮是否用了远端代码
+    plan_used: bool                # 是否带实现方案
+    plan_by: str                   # 方案来源：human / remote
+    scope: dict                    # 规模分级信息（level 等）
+    verified: int                  # 通过的函数数
+    total: int                     # 总函数数
+    need_human: str                # 非空 = 收敛判据叫人
+    task_id: str                   # 任务 id（台账/日志用）
+    rounds: int                    # 跑了多少轮
+    rot: dict                      # 轮次台账
+    doctor: dict                   # 体检结果
+    iso_degraded: object           # 隔离降级信息
+    flow_smoke: object             # 跨模块冒烟结果
+    biz_flow: object               # 业务流结果
+    ceiling: dict | None           # 能力上限台账（由 _night_record_ledger 填）
+    oscillation: dict              # 振荡记录
+    emit: object = None            # 事件回调
+
+
+def _night_record_ledger(ws: Path, *, task_id: str, scope: dict, verified: int,
+                         total: int, reason: str, hist: list, pol, contracts: dict,
+                         emit=None) -> dict | None:
+    """收工记账：能力上限台账 + 自主实证 + 校准。返回 ceiling 结果（失败则 None）。
+
+    从 _night_inner 抽出（2026-12-03）：原来这 56 行和报告生成、追溯矩阵、结果构造
+    挤在同一段收尾里，改任一行都要通读整个夜班主函数。
+    **行为逐字不变** —— 拆分的唯一目的是让它能被单独读、单独测。
+    """
+    ceiling_res = None
+    try:
+        from . import ceiling as _ceil
+        _usage: dict = {}
+        try:
+            from . import remote as _rm
+            _usage = _rm.usage_summary(task_id) or {}
+        except Exception:                            # noqa: BLE001
+            _usage = {}
+        _cost = float(_usage.get("cost_cny") or 0.0)
+        _human: int | None = None
+        try:
+            from . import db as _dbx
+            _r = _dbx.query(
+                "SELECT count(*) AS n FROM events WHERE task_id=? AND kind IN "
+                "('needhuman','question','plan_gate','approval','approval_pending')",
+                (task_id,))
+            _human = int((_r[0].get("n") if _r else 0) or 0)
+        except Exception:                            # noqa: BLE001
+            _human = None
+        _lv_now = str((scope or {}).get("level") or "S")
+        _ceil.record_scale_evidence(ws, _lv_now, verified, total, cost_cny=_cost,
+                                    reason=str(reason or ""))
+        _ceil.record_autonomy(ws, _lv_now, verified, total,
+                              mode=str(getattr(pol, "mode", "") or ""),
+                              human_interventions=_human, cost_cny=_cost,
+                              # 「真干了活」不能只看轮次统计里的 orders 字段：
+                              # 实测（round-01a 全部 20/20 通过、写了 4 个模块 226 行）
+                              # 却被记成 did_work=False —— 因为那个字段那一轮没被填。
+                              # 只要这一轮有函数通过机械验收，就说明真的写了代码。
+                              did_work=bool(verified) or any(
+                                  int(h.get("orders") or 0) > 0 for h in (hist or [])))
+        ceiling_res = _ceil.probe_all(ws, contracts, level=_lv_now)
+        if emit:
+            emit("ceiling", {"counts": ceiling_res.get("counts"),
+                             "lines": ceiling_res.get("lines")})
+        # 收工时按真实账本校准一次（auto 可关；样本不足的项会自动保持原样）
+        try:
+            from . import calibration as _cal_end
+            _cal_out = _cal_end.recompute(ws)
+            if emit:
+                emit("calibration", {"changed": _cal_out.get("changed") or [],
+                                     "applied": {k: v for k, v in (_cal_out.get("applied") or {}).items()
+                                                 if k in ("reasoning_reserve", "content_floor",
+                                                          "safety_cap", "module_budget_cny",
+                                                          "code_effort_ceiling")},
+                                     "basis": _cal_out.get("basis") or {}})
+        except Exception as exc:                     # noqa: BLE001
+            if emit:
+                emit("notice", {"message": f"校准跳过：{type(exc).__name__}"})
+    except Exception as exc:                             # noqa: BLE001
+        if emit:
+            emit("notice", {"message": f"能力上限台账跳过：{type(exc).__name__}"})
+    return ceiling_res
+
+
+def _night_finalize(fin: NightFinish) -> NightResult:
+    """收尾出包：交付报告 → 废弃清单 → 追溯矩阵 → NightResult → 运行日志。
+
+    从 _night_inner 抽出（2026-12-03）：与 _night_record_ledger 一起把"收尾"从
+    夜班主函数里独立出来。**行为逐字不变**。
+    """
+    ws = fin.ws
+    delivery = write_delivery(ws, fin.requirement, fin.final, fin.hist, fin.reason,
+                              fin.elapsed,
+                              abandoned=fin.abandoned, remote_used=fin.remote_used,
+                              plan_used=fin.plan_used, plan_by=fin.plan_by,
+                              scope={**(fin.scope or {}), "task_id": fin.task_id,
+                                     "rounds": fin.rounds, "rot": fin.rot,
+                                     "doctor": fin.doctor,
+                                     "isolate_degraded": fin.iso_degraded,
+                                     "flow_smoke": fin.flow_smoke,
+                                     "business_flow": fin.biz_flow,
+                                     "ceiling": fin.ceiling,
+                                     "oscillation": fin.oscillation})
+    _save_abandoned(ws, fin.abandoned)
+    # 追溯矩阵：需求条目 → 契约 → 判据 → 证据 → 产物（甲方要能"三十秒答出来"）
+    try:
+        from . import e2e as e2e_mod, trace as trace_mod
+        trace_mod.write(ws, fin.requirement, fin.contracts, fin.final,
+                        iterate.last_e2e(ws) or e2e_mod.write(ws, fin.contracts, fin.requirement))
+    except Exception as exc:                           # noqa: BLE001
+        if fin.emit:
+            fin.emit("notice", {"message": f"追溯矩阵生成跳过：{type(exc).__name__}"})
+    res = NightResult(True, rounds=fin.hist, verified=fin.verified, total=fin.total,
+                      modules={k: {"funcs": v["funcs"], "verified": v["verified"],
+                                   "stubs": sorted(v["stubs"])} for k, v in fin.final.items()},
+                      delivery_path=str(delivery), reason=fin.reason or "完成",
+                      spent_s=round(fin.elapsed, 1), need_human=fin.need_human)
+    # 日志固定写到运行期数据目录的 _logs/（开发态=仓库根，安装版=%LOCALAPPDATA%\SixCoder），
+    # 不跟随 cwd（否则从不同目录启动会散成好几处，实测踩过）
+    from . import paths as _paths
+    logs = _paths.logs_dir()
+    logs.mkdir(parents=True, exist_ok=True)
+    (logs / f"night-{fin.task_id}.json").write_text(
+        json.dumps({"result": res.__dict__, "curve": workorder.progress_curve(fin.task_id)},
+                   ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    return res
+
+
+def _night_budget_stop(ws: Path, task_id: str, *, emit=None) -> str:
+    """预算/余额停机判定：返回停机原因（**空串 = 不停**）。
+
+    从 _night_inner 抽出（2026-12-03，I3 拆分第二步）：评审把"预算"列为夜班该有的
+    六个纯函数之一。这块原本和轮循环其余部分混在一起，改停机线要通读整个主函数。
+    **行为逐字不变** —— 余额闸（官方事实）优先于预算闸（引擎估算），
+    只有预算闸触发才升档（余额耗尽升线只是白跑一轮）。
+    """
+    from . import budget_estimate as _be
+    if not _be.system_budget_stopped(ws, task_id):
+        return ""
+    _why = "系统总预算超额 5%，自动收工（详见交付报告）"
+    _by_balance = False
+    try:
+        from . import balance as _bal
+        _hit, _bwhy = _bal.balance_exhausted()
+        if _hit:
+            _by_balance = True
+            _why = ("**官方余额已耗尽**（%s）→ 自动收工"
+                    "（余额是官方事实，比自算花费更硬）" % _bwhy)
+    except Exception:                            # noqa: BLE001
+        pass
+    # **预算闸触发才升档**（2026-11-19 用户口径）：停一次后允许正常重启，
+    # 下次停机线 = 上一档 ×1.2（105→126→151.2…）。余额耗尽不升档——
+    # 没钱就是没钱，升线只会让它白跑一轮又停。
+    if not _by_balance:
+        try:
+            _lvl = _be.bump_stop_level(ws)
+            _thr = _be.stop_threshold(ws)
+            _why += "（已升到第 %d 档，下次停机线 ¥%.2f）" % (_lvl, _thr)
+        except Exception:                        # noqa: BLE001
+            pass
+    if emit:
+        emit("system_budget_stop", {"action": "收工", "reason": _why})
+    return _why
+
+
 def _night_inner(repo: Path, requirement: str, model: str,
           use_remote: bool = True, max_rounds: int = 40, emit=None,
           plan: str = "", contract_file: str = "",
@@ -988,7 +1171,7 @@ def _night_inner(repo: Path, requirement: str, model: str,
             emit("notice", {"message": f"腐烂分计算跳过：{type(exc).__name__}"})
     osc_tracker = _osc.Tracker()
     iso_degraded: list[dict] = []          # 隔离层降级记录（进交付报告）
-    from . import budget_estimate as _be   # 唯一停机线：系统总预算（用户不可设上限）
+    # （唯一停机线 = 系统总预算的判断已抽到 _night_budget_stop，2026-12-03）
 
     # ---- 能力覆盖状态（§三「机械验收：判据 + 闸门 + 端到端业务流」）----
     # 造物模式长期**不跑**能力覆盖 → 端到端红灯没人知道 → 完成判据只看模块契约。
@@ -1017,34 +1200,11 @@ def _night_inner(repo: Path, requirement: str, model: str,
                 pass
         # 钱到顶就停：只记花费不拦人的问题在这里补上
         # 唯一停机机制：总花费超过系统总预算 5% 自动停机（预算写在 .sixcoder/budget.json，用户不可改）
-        if _be.system_budget_stopped(ws, task_id):
-            # 双闸并行（2026-11-11）：说清是**哪个闸**触发的。
-            # 余额闸 = 官方事实（余额耗尽）；预算闸 = 引擎记账（估算）。
-            _why = "系统总预算超额 5%，自动收工（详见交付报告）"
-            _by_balance = False
-            try:
-                from . import balance as _bal
-                _hit, _bwhy = _bal.balance_exhausted()
-                if _hit:
-                    _by_balance = True
-                    _why = ("**官方余额已耗尽**（%s）→ 自动收工"
-                            "（余额是官方事实，比自算花费更硬）" % _bwhy)
-            except Exception:                            # noqa: BLE001
-                pass
-            # **预算闸触发才升档**（2026-11-19 用户口径）：停一次后允许正常重启，
-            # 下次停机线 = 上一档 ×1.2（105→126→151.2…）。余额耗尽不升档——
-            # 没钱就是没钱，升线只会让它白跑一轮又停。
-            if not _by_balance:
-                try:
-                    _lvl = _be.bump_stop_level(ws)
-                    _thr = _be.stop_threshold(ws)
-                    _why += "（已升到第 %d 档，下次停机线 ¥%.2f）" % (_lvl, _thr)
-                except Exception:                        # noqa: BLE001
-                    pass
-            reason = _why
+        # 判定逻辑已抽成 _night_budget_stop（2026-12-03，I3 拆分第二步），行为逐字不变。
+        _stop_reason = _night_budget_stop(ws, task_id, emit=emit)
+        if _stop_reason:
+            reason = _stop_reason
             need_human = reason     # 预算/余额耗尽：继续跑也没钱，必须叫人
-            if emit:
-                emit("system_budget_stop", {"action": "收工", "reason": reason})
             break
         # ---- 人的中途修改意见（2026-11-24）：**轮边界生效** ----
         # 为什么放在这里而不是节点里：正在写的节点不能被半路打断 ——
@@ -2061,96 +2221,26 @@ def _night_inner(repo: Path, requirement: str, model: str,
     except Exception as exc:                             # noqa: BLE001
         if emit:
             emit("notice", {"message": f"业务流跳过：{type(exc).__name__}"})
-    # 能力上限台账：收工时现算"这次做到哪一步"，并把证据登记进台账（不是手写）。
-    # 自主实证的"人工介入数"从事件库里数（needhuman/question/plan_gate/approval），
-    # 数不到就写 None —— None 不算自主实证，宁可承认没有。
-    ceiling_res = None
-    try:
-        from . import ceiling as _ceil
-        _usage: dict = {}
-        try:
-            from . import remote as _rm
-            _usage = _rm.usage_summary(task_id) or {}
-        except Exception:                            # noqa: BLE001
-            _usage = {}
-        _cost = float(_usage.get("cost_cny") or 0.0)
-        _human: int | None = None
-        try:
-            from . import db as _dbx
-            _r = _dbx.query(
-                "SELECT count(*) AS n FROM events WHERE task_id=? AND kind IN "
-                "('needhuman','question','plan_gate','approval','approval_pending')",
-                (task_id,))
-            _human = int((_r[0].get("n") if _r else 0) or 0)
-        except Exception:                            # noqa: BLE001
-            _human = None
-        _lv_now = str((scope or {}).get("level") or "S")
-        _ceil.record_scale_evidence(ws, _lv_now, verified, total, cost_cny=_cost,
-                                    reason=str(reason or ""))
-        _ceil.record_autonomy(ws, _lv_now, verified, total,
-                              mode=str(getattr(pol, "mode", "") or ""),
-                              human_interventions=_human, cost_cny=_cost,
-                              # 「真干了活」不能只看轮次统计里的 orders 字段：
-                              # 实测（round-01a 全部 20/20 通过、写了 4 个模块 226 行）
-                              # 却被记成 did_work=False —— 因为那个字段那一轮没被填。
-                              # 只要这一轮有函数通过机械验收，就说明真的写了代码。
-                              did_work=bool(verified) or any(
-                                  int(h.get("orders") or 0) > 0 for h in (hist or [])))
-        ceiling_res = _ceil.probe_all(ws, contracts, level=_lv_now)
-        if emit:
-            emit("ceiling", {"counts": ceiling_res.get("counts"),
-                             "lines": ceiling_res.get("lines")})
-        # 收工时按真实账本校准一次（auto 可关；样本不足的项会自动保持原样）
-        try:
-            from . import calibration as _cal_end
-            _cal_out = _cal_end.recompute(ws)
-            if emit:
-                emit("calibration", {"changed": _cal_out.get("changed") or [],
-                                     "applied": {k: v for k, v in (_cal_out.get("applied") or {}).items()
-                                                 if k in ("reasoning_reserve", "content_floor",
-                                                          "safety_cap", "module_budget_cny",
-                                                          "code_effort_ceiling")},
-                                     "basis": _cal_out.get("basis") or {}})
-        except Exception as exc:                     # noqa: BLE001
-            if emit:
-                emit("notice", {"message": f"校准跳过：{type(exc).__name__}"})
-    except Exception as exc:                             # noqa: BLE001
-        if emit:
-            emit("notice", {"message": f"能力上限台账跳过：{type(exc).__name__}"})
-    delivery = write_delivery(ws, requirement, final, hist, reason, time.time() - t0,
-                              abandoned=abandoned, remote_used=remote_code_used,
-                              plan_used=bool((effective_plan or "").strip()),
-                              plan_by=("human" if (plan or "").strip() else
-                                       ("remote" if (auto_plan or "").strip() else "")),
-                              scope={**(scope or {}), "task_id": task_id, "rounds": rnd,
-                                     "rot": rot_map, "doctor": doctor_res,
-                                     "isolate_degraded": iso_degraded,
-                                     "flow_smoke": flow_smoke, "business_flow": biz_flow,
-                                     "ceiling": ceiling_res,
-                                     "oscillation": osc_tracker.to_dict()})
-    _save_abandoned(ws, abandoned)
-    # 追溯矩阵：需求条目 → 契约 → 判据 → 证据 → 产物（甲方要能"三十秒答出来"）
-    try:
-        from . import e2e as e2e_mod, trace as trace_mod
-        trace_mod.write(ws, requirement, contracts, final,
-                        iterate.last_e2e(ws) or e2e_mod.write(ws, contracts, requirement))
-    except Exception as exc:                           # noqa: BLE001
-        if emit:
-            emit("notice", {"message": f"追溯矩阵生成跳过：{type(exc).__name__}"})
-    res = NightResult(True, rounds=hist, verified=verified, total=total,
-                      modules={k: {"funcs": v["funcs"], "verified": v["verified"],
-                                   "stubs": sorted(v["stubs"])} for k, v in final.items()},
-                      delivery_path=str(delivery), reason=reason or "完成",
-                      spent_s=round(time.time() - t0, 1), need_human=need_human)
-    # 日志固定写到运行期数据目录的 _logs/（开发态=仓库根，安装版=%LOCALAPPDATA%\SixCoder），
-    # 不跟随 cwd（否则从不同目录启动会散成好几处，实测踩过）
-    from . import paths as _paths
-    logs = _paths.logs_dir()
-    logs.mkdir(parents=True, exist_ok=True)
-    (logs / f"night-{task_id}.json").write_text(
-        json.dumps({"result": res.__dict__, "curve": workorder.progress_curve(task_id)},
-                   ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-    return res
+    # 收尾两段已抽成模块级函数（2026-12-03，I3 拆分第一步）：
+    #   _night_record_ledger —— 能力上限台账 + 自主实证 + 校准
+    #   _night_finalize      —— 交付报告 + 废弃清单 + 追溯矩阵 + NightResult + 运行日志
+    # 拆分的理由：这两段原本长在主函数里、靠二十来个局部变量互相喂，
+    # 改任一行都要通读整个夜班。**行为逐字不变**（elapsed 统一取一次，
+    # 原先算两遍、相差在 0.1 秒舍入内）。
+    ceiling_res = _night_record_ledger(ws, task_id=task_id, scope=scope,
+                                       verified=verified, total=total, reason=reason,
+                                       hist=hist, pol=pol, contracts=contracts, emit=emit)
+    return _night_finalize(NightFinish(
+        ws=ws, requirement=requirement, contracts=contracts, final=final, hist=hist,
+        reason=reason, elapsed=time.time() - t0, abandoned=abandoned,
+        remote_used=remote_code_used,
+        plan_used=bool((effective_plan or "").strip()),
+        plan_by=("human" if (plan or "").strip() else
+                 ("remote" if (auto_plan or "").strip() else "")),
+        scope=scope, verified=verified, total=total, need_human=need_human,
+        task_id=task_id, rounds=rnd, rot=rot_map, doctor=doctor_res,
+        iso_degraded=iso_degraded, flow_smoke=flow_smoke, biz_flow=biz_flow,
+        ceiling=ceiling_res, oscillation=osc_tracker.to_dict(), emit=emit))
 
 
 def _missing_deps(ws: Path) -> list[str]:
