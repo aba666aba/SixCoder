@@ -1140,6 +1140,96 @@ def _strip_engine_routes(src: str, owned: set) -> str:
     return head + WEB_ROUTE_BEGIN + blk2 + WEB_ROUTE_END + tail
 
 
+def apply_web_wiring_body(*, _auth_path=None,
+               _p2=None,
+               _reg_all=None,
+               _rfmod=None,
+               _v=None,
+               done=None,
+               mod=None,
+               per_mod=None,
+               touched_out=None,
+               ws=None,
+               x=None) -> dict:
+    """（2026-12-03，I3 拆分）从 apply_web_wiring 搬出的整块。
+
+    状态进出显式：需要的外部状态从参数进来，改动过的从返回值交回。
+    块内属于宿主循环的 break/continue 已改写为"交回状态"，
+    块内的提前 return 改为交回 early（调用方收到就收工）。**行为逐字不变**。
+    """
+
+    def _state() -> dict:
+        """交回本块改过的状态（键名即变量名）。"""
+        return {
+        "_v": _v,
+        "x": x,
+        }
+
+    def _stop(res) -> dict:
+        """提前收工：交回结果与当前状态。"""
+        _s = _state()
+        _s["early"] = res
+        return _s
+
+    # 块内新建、之后才被读到的变量：先给 None，某条路径没赋值时交回 None
+    for mod in _candidate_modules(ws):
+        # **只渲染引擎接管的端点** —— 作者已注册的（authored）保留原样，
+        # 引擎既不摘也不重复注册（否则异名场景下路由会被摘掉又接不上）。
+        routes = [r for r in (per_mod.get(mod) or []) if not r.get("authored")]
+        _auth_here = [r for r in (per_mod.get(mod) or []) if r.get("authored")]
+        try:
+            src = (Path(ws) / mod).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        # 摘掉**别的模块**里同路径的注册（它们是猜错的抢跑，§11.4g）
+        # 权威模块 = 点名表说的模块；点名表没说 → 保留（11-10 铁律：别乱摘）
+        _strip_extra: set[tuple[str, str]] = set()
+        for (_v, _p2) in _reg_all:
+            _auth = _auth_path.get(_rfmod.normalize(_p2), "")
+            if _auth and _auth != mod:
+                _strip_extra.add((_v, _p2))
+        src, _removed = _strip_author_routes(
+            src, {(str(r["method"]), str(r["path"])) for r in routes})
+        src, _added = _ensure_imports(src)
+        # 作者用了 @router.xxx 却没定义 router → 补一行样板（否则模块 import 就炸）
+        src, _rfix = _ensure_router_decl(src)
+        if _rfix:
+            _added = list(_added) + ["router = APIRouter()"]
+        src, _local = _ensure_local_imports(ws, src, mod)
+        if _local:
+            _added = list(_added) + _local
+        if _removed or _added:
+            try:
+                (Path(ws) / mod).write_text(src, encoding="utf-8")
+                if mod not in touched_out:
+                    touched_out.append(mod)          # §11.4m：接线改动要能被复验/回滚
+            except OSError:
+                pass
+            if _removed:
+                done.append(f"{mod}: 摘掉作者自挂的 {', '.join(_removed[:3])}")
+            if _added:
+                done.append(f"{mod}: 补 import {', '.join(x.split()[-1] for x in _added[:3])}")
+        res = ensure_web_router(ws, mod, routes, _module_signatures(_author_area(src)),
+                                full=True, touched=touched_out)
+        if res.get("wrote") and routes:
+            done.append(f"{mod}:{len(routes)} 条路由")
+        if _auth_here:
+            done.append(f"{mod}:{len(_auth_here)} 条路由由作者自己注册（引擎不接管）")
+        # 接线表要和**文件里真实注册的**一致：渲染时被跳过的（参数接不上）
+        # 不许还留在表里 —— 否则 include 列表以为它注册了，实际是 404，
+        # 排查时两边对不上（实测 2026-11-10：web_routes.json 记着
+        # `GET /api/v1/topics/{topic_id}` → 实际文件里没有）。
+        _rendered = set(str(x) for x in (res.get("rendered") or []))
+        if routes and _rendered is not None:
+            per_mod[mod] = [r for r in (per_mod.get(mod) or [])
+                            if r.get("authored")
+                            or f"{str(r.get('method') or '').upper()} {r.get('path')}" in _rendered]
+
+    _s = _state()
+    _s["early"] = None
+    return _s
+
+
 def apply_web_wiring(ws, bp, route_funcs: dict | None = None,
                      touched: list | None = None) -> list[str]:
     """按蓝图重建**全部**路由接线（纯函数式：注册表是输出，不参与输入）。
@@ -1348,58 +1438,12 @@ def apply_web_wiring(ws, bp, route_funcs: dict | None = None,
 
     # ③ 整块重渲染（含"没有路由的模块"也要把旧引擎段清掉）
     done: list[str] = []
-    for mod in _candidate_modules(ws):
-        # **只渲染引擎接管的端点** —— 作者已注册的（authored）保留原样，
-        # 引擎既不摘也不重复注册（否则异名场景下路由会被摘掉又接不上）。
-        routes = [r for r in (per_mod.get(mod) or []) if not r.get("authored")]
-        _auth_here = [r for r in (per_mod.get(mod) or []) if r.get("authored")]
-        try:
-            src = (Path(ws) / mod).read_text(encoding="utf-8-sig", errors="replace")
-        except OSError:
-            continue
-        # 摘掉**别的模块**里同路径的注册（它们是猜错的抢跑，§11.4g）
-        # 权威模块 = 点名表说的模块；点名表没说 → 保留（11-10 铁律：别乱摘）
-        _strip_extra: set[tuple[str, str]] = set()
-        for (_v, _p2) in _reg_all:
-            _auth = _auth_path.get(_rfmod.normalize(_p2), "")
-            if _auth and _auth != mod:
-                _strip_extra.add((_v, _p2))
-        src, _removed = _strip_author_routes(
-            src, {(str(r["method"]), str(r["path"])) for r in routes})
-        src, _added = _ensure_imports(src)
-        # 作者用了 @router.xxx 却没定义 router → 补一行样板（否则模块 import 就炸）
-        src, _rfix = _ensure_router_decl(src)
-        if _rfix:
-            _added = list(_added) + ["router = APIRouter()"]
-        src, _local = _ensure_local_imports(ws, src, mod)
-        if _local:
-            _added = list(_added) + _local
-        if _removed or _added:
-            try:
-                (Path(ws) / mod).write_text(src, encoding="utf-8")
-                if mod not in touched_out:
-                    touched_out.append(mod)          # §11.4m：接线改动要能被复验/回滚
-            except OSError:
-                pass
-            if _removed:
-                done.append(f"{mod}: 摘掉作者自挂的 {', '.join(_removed[:3])}")
-            if _added:
-                done.append(f"{mod}: 补 import {', '.join(x.split()[-1] for x in _added[:3])}")
-        res = ensure_web_router(ws, mod, routes, _module_signatures(_author_area(src)),
-                                full=True, touched=touched_out)
-        if res.get("wrote") and routes:
-            done.append(f"{mod}:{len(routes)} 条路由")
-        if _auth_here:
-            done.append(f"{mod}:{len(_auth_here)} 条路由由作者自己注册（引擎不接管）")
-        # 接线表要和**文件里真实注册的**一致：渲染时被跳过的（参数接不上）
-        # 不许还留在表里 —— 否则 include 列表以为它注册了，实际是 404，
-        # 排查时两边对不上（实测 2026-11-10：web_routes.json 记着
-        # `GET /api/v1/topics/{topic_id}` → 实际文件里没有）。
-        _rendered = set(str(x) for x in (res.get("rendered") or []))
-        if routes and _rendered is not None:
-            per_mod[mod] = [r for r in (per_mod.get(mod) or [])
-                            if r.get("authored")
-                            or f"{str(r.get('method') or '').upper()} {r.get('path')}" in _rendered]
+    _av = locals()
+    _blk = apply_web_wiring_body(**{k: _av[k] for k in ("_auth_path", "_p2", "_reg_all", "_rfmod", "_v", "done", "mod", "per_mod", "touched_out", "ws", "x",) if k in _av})
+    _v = _blk["_v"]
+    x = _blk["x"]
+    if _blk.get("early") is not None:
+        return _blk["early"]
 
     # ③.5 **摘掉重复注册**（2026-11-11，§11.4g）
     # 同一个路径在多个模块注册 → FastAPI 里先 include 的抢先注册 →

@@ -901,6 +901,346 @@ def _fix_imports_after_write(ws: Path, p: Path, emit, how: str) -> str:
     return out
 
 
+def author_bodies_body(*, _delegate=None,
+               _failed_src=None,
+               _file_block=None,
+               _grew=None,
+               _need_refresh=None,
+               _prev_ev=None,
+               _rtl=None,
+               _stuck=None,
+               _tool_fin=None,
+               attempt=None,
+               attempts=None,
+               contract=None,
+               contract_txt=None,
+               contracts_all=None,
+               ctx=None,
+               emit=None,
+               existing=None,
+               funcs=None,
+               issues=None,
+               k=None,
+               last=None,
+               local_model=None,
+               max_out=None,
+               model_plan=None,
+               n=None,
+               names=None,
+               only=None,
+               p=None,
+               path=None,
+               protocol=None,
+               remote=None,
+               skeleton=None,
+               step_index=None,
+               task_id=None,
+               tool_loop=None,
+               tool_rounds=None,
+               want_funcs=None,
+               workingset=None,
+               ws=None) -> dict:
+    """（2026-12-03，I3 拆分）从 author_bodies 搬出的整块。
+
+    状态进出显式：需要的外部状态从参数进来，改动过的从返回值交回。
+    块内属于宿主循环的 break/continue 已改写为"交回状态"，
+    块内的提前 return 改为交回 early（调用方收到就收工）。**行为逐字不变**。
+    """
+
+    def _state() -> dict:
+        """交回本块改过的状态（键名即变量名）。"""
+        return {
+        "issues": issues,
+        "last": last,
+        }
+
+    def _stop(res) -> dict:
+        """提前收工：交回结果与当前状态。"""
+        _s = _state()
+        _s["early"] = res
+        return _s
+
+    # 块内新建、之后才被读到的变量：先给 None，某条路径没赋值时交回 None
+    for attempt in range(1, max(1, attempts) + 1):
+        if attempt > 1 and _need_refresh[0]:
+            # 失败后引擎手里的"文件现状"必须更新：`existing` 是合并基线，
+            # `skeleton` 是给远端看的骨架，`_file_block` 是喂给远端的全文。
+            # 三样都停在动手前的旧版 → 远端看不到自己刚写坏的那份 → 只能整文件重写，
+            # 而且合并基线也是旧的 → 上一轮已经写对的部分被丢掉重来。
+            existing = p.read_text(encoding="utf-8-sig", errors="replace") if p.exists() else ""
+            skeleton = render_skeleton(want_funcs, existing_src=existing, include_bodies=True)
+            _file_block = _read_file_block(retry=True) or _file_block
+            _need_refresh[0] = False
+        # 输出格式示例用**本次真实的函数名**：原来写死的是别的项目的函数名
+        # （create_topic_draft），远端照抄 → 名字不在骨架里 → 被过滤掉 →
+        # 报"契约函数缺失：<函数名>（文件里根本没有这些函数）"（真机实测 2026-11-09）。
+        _ex_names = [n for n in (only or names)][:3] or names[:3]
+        _format_example = "\n".join(
+            f"# ===== {n} =====\n# 在这里写 {n} 的函数体（顶格，不要 def 行）"
+            for n in _ex_names) or "# ===== 目标函数名 =====\n..."
+        prompt = BODIES_PROMPT.format(
+            format_example=_format_example,
+            file_block=_file_block,
+            protocol=protocol.render("delegate"),
+            limits=_quality_limits_text(ws),
+            skeleton_block=f"【骨架（已由引擎渲染好，你只补函数体）】\n```python\n{skeleton}\n```",
+            contract_block=f"【契约】\n{contract_txt}",
+            plan_block=(f"【实现方案】\n{_tokens.cut(model_plan.strip(), REMOTE_TEXT_CHARS)}" if model_plan else ""
+                        ) + (f"\n{workingset}" if workingset else ""),
+            # 判据反馈是远端**唯一的失败真相**：不掐（只有 provider 上下文兜底）。
+            evidence_block=(f"【上一版被判红，必须改掉】\n{_tokens.cut(last, REMOTE_TEXT_CHARS)}"
+                            if attempt > 1 else ""))
+        if attempt > 1 and only:
+            prompt += ("\n\n【这次只重写这几个函数体】" + "、".join(only))
+        if attempt > 1 and _stuck[0]:
+            # 同一错误重复 → 明确换路：先查证，再改；别再凭记忆重写一遍
+            prompt += ("\n\n【上一版的失败和这次**完全相同**，说明原样重写没用。"
+                       "请先查证再动手：\n"
+                       "  1. 用 outline / imports / check_import / contract_for / read_file "
+                       "看清这个文件的真实结构、依赖和契约要求；\n"
+                       "  2. 判断它到底是**判据与实现矛盾**、**缺上下文**还是**真的不会写**；\n"
+                       "  3. 只改上面点名的函数，别重写整个文件。")
+        # §20.4 落点 3：契约声明了产物文件 → 提示词带上清单与交回格式
+        _arts_b = list(getattr(contract, "artifacts", None) or [])
+        if _arts_b:
+            try:
+                from . import contract as _cm_a
+                prompt += "\n\n" + _cm_a.artifacts_prompt(_arts_b)
+            except Exception:                            # noqa: BLE001
+                pass
+        # §20.6 C 档：契约里还声明了工程产物（迁移/锁文件/compose/健康检查/
+        # 可观测性）时，提示词必须带上"交回格式与判据要求"。
+        # 只注入段声明而不告诉远端怎么交文件 → 它看到清单也不会产出，
+        # 判据永远红、系统还以为是"模型写不出来"（与 §20.1 证据 2 同病根）。
+        try:
+            from . import enterprise as _ent_a
+            _eng_specs = _ent_a.parse_sections(str(contract_txt or ""))
+            _eng_hint = _ent_a.sections_prompt(_eng_specs)
+            if _eng_hint:
+                prompt += "\n\n" + _eng_hint
+        except Exception:                                # noqa: BLE001
+            pass
+        if ctx:
+            prompt += "\n\n【其它模块的签名参考（只读，不要改）】\n" + _tokens.cut(ctx, REMOTE_TEXT_CHARS)
+        # json_mode=False：代码走 ```python 围栏（原生形态），不再塞进 JSON 字符串。
+        # 实测 2026-11-09：JSON 里的多行括号反复 `'(' was never closed`，同样模型、
+        # 同样契约，只换输出协议。
+        # 远端**带只读工具**写码：先看真实代码/契约/依赖，再交函数体。
+        # 这条路之前是**零工具**的：远端只能凭注入的片段猜文件里长什么样 ->
+        # "用了没 import 的名字""字段名猜错""重写已有函数"这类错反复出现。
+        #
+        # **现状（2026-11-24 核对）**：已经接上了 —— 见下面 if tool_loop 分支里
+        # `_lp = _rtl.ToolLoop(...)` + `_lr = _lp.run(prompt)`，工具调用会被真的
+        # 解析/执行/回灌。原先那句"从不解析/执行/回灌"是**修复前**的描述，
+        # 留着只说明为什么要有这段代码；判断现状请直接看下面的调用。
+        _ans = ""
+        _usage: dict = {}
+        _remote_failed = [False]   # 远端调用本身失败 → 不再补打一次（省一次花费）
+        _remote_err = [""]        # 远端失败的**原始原因**（不丢信息：401/402/网络/限流要分得清）
+        r: dict = {}          # 统一形状：工具路径没有远端响应对象，先给空壳
+        if tool_loop:
+            try:
+                from . import remotetools as _rtl
+
+                def _fc(_instr: str, messages: list, _tools=None) -> dict:
+                    """远端调用：带**原生 function calling**（官方 tools 通路）。"""
+                    nonlocal _usage
+                    rr = remote.complete(_instr, task_id=task_id or "bodies",
+                                        node_id=f"bodies:{path}", workspace=str(ws),
+                                        emit=emit, step_index=step_index,
+                                        json_mode=False, max_out=max_out,
+                                        messages=messages, tools=_tools)
+                    if isinstance(rr, dict):
+                        _usage = rr.get("usage") or {}
+                        if not rr.get("ok"):
+                            _remote_failed[0] = True      # 远端本身失败 → 别再打一次
+                            _remote_err[0] = str(rr.get("error") or "")[:200]
+                        return _stop({"answer": rr.get("answer") or "",
+                                "tool_calls": list(rr.get("tool_calls") or []),
+                                "message": rr.get("message") or {},
+                                # 2026-11-09：finish_reason 必须透传（截断判定的硬信号）
+                                "finish_reason": str(rr.get("finish_reason") or ""),
+                                # 2026-11-10：error 也要透传 —— 要靠它判"这个模型不支持
+                                # tools"（那就换通路，不是当成能力不足）
+                                "error": str(rr.get("error") or "")[:300]})
+                    return _stop({"answer": "", "tool_calls": [], "message": {},
+                            "finish_reason": "", "error": ""})
+
+                from . import capability as _cap0
+                _mode0, _model0, _compat0 = _cap0.current_tool_mode()
+                _lp = _rtl.ToolLoop(ws, max_rounds=tool_rounds, emit=emit, complete_fn=_fc,
+                                    max_out=max_out, tool_mode=_mode0,
+                                    model=_model0, compat=_compat0)
+                _lr = _lp.run(prompt)
+                _ans = str(_lr.get("answer") or "")
+                if emit:
+                    emit("author_tools", {"path": path, "rounds": _lr.get("rounds"),
+                                          "tools": len(_lr.get("tool_calls") or []),
+                                          "denied": len(_lr.get("denied") or [])})
+                _tool_fin = str(_lr.get("finish_reason") or "")
+                r = {"usage": _usage, "by": "", "answer": _ans,
+                     # 2026-11-09：工具循环的 finish_reason 也要传下去（截断判定的硬信号）
+                     "finish_reason": _tool_fin}
+            except Exception as exc:                        # noqa: BLE001
+                if emit:
+                    emit("notice", {"message": f"写码工具循环跳过：{type(exc).__name__}"})
+                _ans = ""
+        if not _ans and not _remote_failed[0]:
+            r = remote.complete(prompt, task_id=task_id or "bodies", node_id=f"bodies:{path}",
+                                workspace=str(ws), emit=emit, step_index=step_index,
+                                json_mode=False, max_out=max_out)
+            if not r.get("ok"):
+                # 2026-11-09：断网要和"远端答错"分开标记。
+                # 断网不是模型能力问题 —— 记成"模型不会写"就会误导后续决策
+                # （换模型/加轮次这类无效动作）。network_unreachable=True 时，
+                # 上层知道这次失败与代码质量无关，可以等网络恢复再来。
+                _err = str(r.get("error") or "")
+                _net = remote.is_network_error(_err)
+                return _stop({"ok": False,
+                        "reason": (f"远端网络不可达（等网络恢复后可重试）：{_err}" if _net
+                                   else f"远端调用失败：{_err}")[:200],
+                        "network_unreachable": _net,
+                        "attempt": attempt, "system_issues": issues})
+            _ans = r.get("answer") or ""
+            _usage = r.get("usage") or {}
+        elif _remote_failed[0]:
+            # 2026-11-09：把远端的**原始原因**带出去。
+            # 原来只写"远端调用失败（工具循环已试过）" —— 401 key 失效 / 402 欠费 /
+            # 网络不通 / 被限流 全被抹平成同一句话，人和报告都看不出该做什么。
+            _why = _remote_err[0] or "（远端没给出原因）"
+            # 2026-11-10 修复：`_remote_mod` 从未导入 → 远端调用一失败就 NameError
+            # 崩溃，把真实错误（401/402/限流）掩盖成崩溃现场（check_budget 实锤）。
+            from . import remote as _remote_mod
+            return _stop({"ok": False,
+                    "reason": f"远端调用失败：{_why}"[:300],
+                    "remote_error": _why,
+                    "remote_fatal": bool(_remote_mod.is_fatal_remote_error(_why)),
+                    "attempt": attempt, "system_issues": issues})
+        _u = r.get("usage") or {}
+        _used = max(0, int(_u.get("completion_tokens") or 0)
+                    - int(_u.get("reasoning_tokens") or 0))          # 只看正文
+        # 2026-11-09 修：截断判定改用**硬信号** finish_reason=='length'。
+        # 原来用 `_used >= max_out*0.98` 去猜 —— 而 max_out 曾被按任务量算成 3000/1200，
+        # 于是远端正常写 3000 token 正文就被误判成"被配额截断" → 放大重试 → 白烧一轮钱
+        # → 下一轮同一份失败证据 → heal_stop。实测本轮真实夜班：
+        # `output_budget max_out=3000` 紧接 `heal_stop（失败证据与上一轮完全相同）`。
+        # 现在 max_out 恒为模型物理上限（tokens.output_budget 不再按任务量掐），
+        # 数字猜测这条路已经没意义；finish_reason 是远端自己说的，够硬。
+        _fin = str(r.get("finish_reason") or "")
+        _truncated = (_fin == "length") or (_used >= max(1, int(max_out * 0.98)))
+        if _truncated and _grew[0] < 2:
+            _grew[0] += 1
+            _old = max_out
+            max_out = min(384000, max(max_out * 4, REMOTE_OUT_FLOOR))
+            if emit:
+                emit("output_budget", {"path": path, "max_out": max_out, "grew_from": _old,
+                                       "finish_reason": _fin, "content_tokens": _used,
+                                       "why": "上一版输出顶到配额上限，判为截断而非能力问题"})
+            last = (f"上一版输出被截断（正文 {_used} token，finish_reason={_fin or 'n/a'}）。"
+                    "请**完整**输出每个函数体，不要省略、不要用「...」代替。")
+            continue
+        _ans = r.get("answer") or ""
+        data = _parse_json(_ans) or {}
+        bodies, helpers = parse_fenced_bodies(_ans)
+        if not bodies:                       # 回退：老格式（模型仍给了 JSON）
+            bodies = (data or {}).get("bodies") or {}
+        if not helpers:
+            helpers = (data or {}).get("helpers") or {}
+        issues += [x for x in ((data or {}).get("system_issues") or []) if isinstance(x, dict)]
+        delegated = (data or {}).get("delegate") or []
+        if not isinstance(bodies, dict) or not bodies:
+            last = '没有给出 {"bodies":{...}}'
+            continue
+        # 只接受骨架里有的函数名（防止它自造名字）
+        bodies = {k: v for k, v in bodies.items() if k in names}
+        base = existing if only else ""
+        # **关键**：只要文件已经存在，就必须"在现有文件上只替换本轮目标函数"。
+        # 踩过的坑：only 为空（=本轮要重写全部）时会走 render_skeleton（所有函数都是桩），
+        # 于是模型**没返回的那些函数**就被擦成 NotImplementedError → 已验证的函数被弄坏 →
+        # 回归回滚 → 无限重写。所以这里永远合并到现有文件，只有文件本来不存在才用全新骨架。
+        targets = only or names
+        if existing.strip():
+            # 局部重写：只替换 targets；模型少给的函数体**还原成原实现**（绝不擦成桩）
+            code, missing = rebuild_partial(existing, funcs, targets, bodies, helpers)
+        else:
+            code, missing = apply_bodies(render_skeleton(want_funcs, existing_src=existing),
+                                         bodies, helpers, stub_missing=True)
+        ok_syntax, why = _compile_ok(code)
+        if not ok_syntax:
+            _failed_src[0] = code                # 这份没写盘，诊断时要把上下文带给远端
+            # 先定位是**哪一个函数体**写坏的（窄证据）；下一轮只让它重写那一个
+            blame = _blame_body(want_funcs, bodies)
+            last = f"填进骨架后解析不了：{why}"
+            if blame:
+                last += "（问题函数：" + "；".join(blame[:3]) + "）"
+                only = [b.split(":")[0] for b in blame]
+            continue
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(code, encoding="utf-8")
+        code = _fix_imports_after_write(ws, p, emit, "bodies")
+        # §20.4 落点 3：把回复里的产物文件块写到声明的路径（模板/静态资源）。
+        # 缺了不在这里拦 —— 判据（artifact_exists）会红，反馈自动带着"文件不存在"。
+        if getattr(contract, "artifacts", None):
+            write_artifacts(ws, _ans, contract.artifacts, emit, "bodies")
+        if delegated and local_model:
+            try:
+                _delegate.run(ws, path, delegated, contract, local_model, emit=emit)
+            except Exception:                            # noqa: BLE001
+                pass
+        verdict = _verify(ws, {**contracts_all, path: contract} if contract is not None
+                          else contracts_all, scope=[path])
+        if verdict["ok"]:
+            return _stop({"ok": True, "applied": [path], "attempt": attempt, "bodies": sorted(bodies),
+                    "by": r.get("by") or "", "system_issues": issues,
+                    "usage": r.get("usage") or {}})
+        last = _maybe_diagnose(verdict["feedback"])
+        # 刚落盘的那一版就是被判红的版本 → 下一轮必须重新读盘（见循环顶部）
+        _need_refresh[0] = True
+        # **写不出来**的识别：同一份失败证据连续出现 = 远端在同一个地方反复撞墙
+        # （实测 2026-11-09：app/services/topics.py 连续 4 轮 bodies_feedback）。
+        # 这种情况下**不要再原样重试**：换路 —— 明确要求它先用工具查证真实代码/契约，
+        # 并且只改被点名的函数。机制问题（判据矛盾/上下文不足）不该被当成能力问题反复烧钱。
+        _ev_key = (last or "").strip()[:400]
+        if _ev_key and _ev_key == _prev_ev[0]:
+            _stuck[0] = True
+            if emit:
+                emit("stuck_same_evidence", {"path": path, "attempt": attempt,
+                                              "evidence": _ev_key[:160]})
+        _prev_ev[0] = _ev_key
+        failed = [n for n in names if n in (last or "")]
+        # 粒度阶梯（按证据自动选最细的一档）：
+        #   证据定位到行 → 行级补丁（只改那几行）
+        #   定位到函数   → 下一轮只重发那几个函数体
+        #   都不行       → 下一轮重发全部函数体
+        try:
+            from . import patch as _patch
+            if _patch.is_line_localized(last):
+                fix = _patch.request_line_fix(
+                    ws, path, last, step_index=step_index, task_id=task_id, emit=emit,
+                    verify=lambda: _verify(ws, {**contracts_all, path: contract}
+                                          if contract is not None else contracts_all,
+                                          scope=[path]))
+                if fix.get("ok"):
+                    return _stop({"ok": True, "applied": [path], "attempt": attempt,
+                            "bodies": sorted(bodies), "by": fix.get("by") or "",
+                            "line_patch": fix.get("applied"), "system_issues": issues,
+                            "usage": fix.get("usage") or {}})
+                if emit:
+                    emit("patch_rejected", {"path": path,
+                                            "reason": str(fix.get("reason"))[:200]})
+        except Exception as exc:                         # noqa: BLE001
+            if emit:
+                emit("notice", {"message": f"行级修复跳过：{type(exc).__name__}"})
+        only = failed or only
+        if emit:
+            emit("bodies_feedback", {"path": path, "attempt": attempt,
+                                     "only": only, "evidence": (last or "")[:300]})
+
+    _s = _state()
+    _s["early"] = None
+    return _s
+
+
 def author_bodies(ws: Path, path: str, contract, contracts_all: dict, model_plan: str = "",
                   evidence: str = "", step_index: int = 0, task_id: str = "",
                   emit=None, attempts: int = 3, max_out: int = 0,
@@ -1037,280 +1377,12 @@ def author_bodies(ws: Path, path: str, contract, contracts_all: dict, model_plan
     _stuck = [False]             # 同一错误重复出现 → 换路，别原样重试
     _grew = [0]                  # 输出配额放大次数（顶到上限 → 放大重试，不是能力问题）
     _tool_fin = ""                # 2026-11-09：工具循环的 finish_reason（截断判定硬信号）
-    for attempt in range(1, max(1, attempts) + 1):
-        if attempt > 1 and _need_refresh[0]:
-            # 失败后引擎手里的"文件现状"必须更新：`existing` 是合并基线，
-            # `skeleton` 是给远端看的骨架，`_file_block` 是喂给远端的全文。
-            # 三样都停在动手前的旧版 → 远端看不到自己刚写坏的那份 → 只能整文件重写，
-            # 而且合并基线也是旧的 → 上一轮已经写对的部分被丢掉重来。
-            existing = p.read_text(encoding="utf-8-sig", errors="replace") if p.exists() else ""
-            skeleton = render_skeleton(want_funcs, existing_src=existing, include_bodies=True)
-            _file_block = _read_file_block(retry=True) or _file_block
-            _need_refresh[0] = False
-        # 输出格式示例用**本次真实的函数名**：原来写死的是别的项目的函数名
-        # （create_topic_draft），远端照抄 → 名字不在骨架里 → 被过滤掉 →
-        # 报"契约函数缺失：<函数名>（文件里根本没有这些函数）"（真机实测 2026-11-09）。
-        _ex_names = [n for n in (only or names)][:3] or names[:3]
-        _format_example = "\n".join(
-            f"# ===== {n} =====\n# 在这里写 {n} 的函数体（顶格，不要 def 行）"
-            for n in _ex_names) or "# ===== 目标函数名 =====\n..."
-        prompt = BODIES_PROMPT.format(
-            format_example=_format_example,
-            file_block=_file_block,
-            protocol=protocol.render("delegate"),
-            limits=_quality_limits_text(ws),
-            skeleton_block=f"【骨架（已由引擎渲染好，你只补函数体）】\n```python\n{skeleton}\n```",
-            contract_block=f"【契约】\n{contract_txt}",
-            plan_block=(f"【实现方案】\n{_tokens.cut(model_plan.strip(), REMOTE_TEXT_CHARS)}" if model_plan else ""
-                        ) + (f"\n{workingset}" if workingset else ""),
-            # 判据反馈是远端**唯一的失败真相**：不掐（只有 provider 上下文兜底）。
-            evidence_block=(f"【上一版被判红，必须改掉】\n{_tokens.cut(last, REMOTE_TEXT_CHARS)}"
-                            if attempt > 1 else ""))
-        if attempt > 1 and only:
-            prompt += ("\n\n【这次只重写这几个函数体】" + "、".join(only))
-        if attempt > 1 and _stuck[0]:
-            # 同一错误重复 → 明确换路：先查证，再改；别再凭记忆重写一遍
-            prompt += ("\n\n【上一版的失败和这次**完全相同**，说明原样重写没用。"
-                       "请先查证再动手：\n"
-                       "  1. 用 outline / imports / check_import / contract_for / read_file "
-                       "看清这个文件的真实结构、依赖和契约要求；\n"
-                       "  2. 判断它到底是**判据与实现矛盾**、**缺上下文**还是**真的不会写**；\n"
-                       "  3. 只改上面点名的函数，别重写整个文件。")
-        # §20.4 落点 3：契约声明了产物文件 → 提示词带上清单与交回格式
-        _arts_b = list(getattr(contract, "artifacts", None) or [])
-        if _arts_b:
-            try:
-                from . import contract as _cm_a
-                prompt += "\n\n" + _cm_a.artifacts_prompt(_arts_b)
-            except Exception:                            # noqa: BLE001
-                pass
-        # §20.6 C 档：契约里还声明了工程产物（迁移/锁文件/compose/健康检查/
-        # 可观测性）时，提示词必须带上"交回格式与判据要求"。
-        # 只注入段声明而不告诉远端怎么交文件 → 它看到清单也不会产出，
-        # 判据永远红、系统还以为是"模型写不出来"（与 §20.1 证据 2 同病根）。
-        try:
-            from . import enterprise as _ent_a
-            _eng_specs = _ent_a.parse_sections(str(contract_txt or ""))
-            _eng_hint = _ent_a.sections_prompt(_eng_specs)
-            if _eng_hint:
-                prompt += "\n\n" + _eng_hint
-        except Exception:                                # noqa: BLE001
-            pass
-        if ctx:
-            prompt += "\n\n【其它模块的签名参考（只读，不要改）】\n" + _tokens.cut(ctx, REMOTE_TEXT_CHARS)
-        # json_mode=False：代码走 ```python 围栏（原生形态），不再塞进 JSON 字符串。
-        # 实测 2026-11-09：JSON 里的多行括号反复 `'(' was never closed`，同样模型、
-        # 同样契约，只换输出协议。
-        # 远端**带只读工具**写码：先看真实代码/契约/依赖，再交函数体。
-        # 这条路之前是**零工具**的：远端只能凭注入的片段猜文件里长什么样 ->
-        # "用了没 import 的名字""字段名猜错""重写已有函数"这类错反复出现。
-        #
-        # **现状（2026-11-24 核对）**：已经接上了 —— 见下面 if tool_loop 分支里
-        # `_lp = _rtl.ToolLoop(...)` + `_lr = _lp.run(prompt)`，工具调用会被真的
-        # 解析/执行/回灌。原先那句"从不解析/执行/回灌"是**修复前**的描述，
-        # 留着只说明为什么要有这段代码；判断现状请直接看下面的调用。
-        _ans = ""
-        _usage: dict = {}
-        _remote_failed = [False]   # 远端调用本身失败 → 不再补打一次（省一次花费）
-        _remote_err = [""]        # 远端失败的**原始原因**（不丢信息：401/402/网络/限流要分得清）
-        r: dict = {}          # 统一形状：工具路径没有远端响应对象，先给空壳
-        if tool_loop:
-            try:
-                from . import remotetools as _rtl
-
-                def _fc(_instr: str, messages: list, _tools=None) -> dict:
-                    """远端调用：带**原生 function calling**（官方 tools 通路）。"""
-                    nonlocal _usage
-                    rr = remote.complete(_instr, task_id=task_id or "bodies",
-                                        node_id=f"bodies:{path}", workspace=str(ws),
-                                        emit=emit, step_index=step_index,
-                                        json_mode=False, max_out=max_out,
-                                        messages=messages, tools=_tools)
-                    if isinstance(rr, dict):
-                        _usage = rr.get("usage") or {}
-                        if not rr.get("ok"):
-                            _remote_failed[0] = True      # 远端本身失败 → 别再打一次
-                            _remote_err[0] = str(rr.get("error") or "")[:200]
-                        return {"answer": rr.get("answer") or "",
-                                "tool_calls": list(rr.get("tool_calls") or []),
-                                "message": rr.get("message") or {},
-                                # 2026-11-09：finish_reason 必须透传（截断判定的硬信号）
-                                "finish_reason": str(rr.get("finish_reason") or ""),
-                                # 2026-11-10：error 也要透传 —— 要靠它判"这个模型不支持
-                                # tools"（那就换通路，不是当成能力不足）
-                                "error": str(rr.get("error") or "")[:300]}
-                    return {"answer": "", "tool_calls": [], "message": {},
-                            "finish_reason": "", "error": ""}
-
-                from . import capability as _cap0
-                _mode0, _model0, _compat0 = _cap0.current_tool_mode()
-                _lp = _rtl.ToolLoop(ws, max_rounds=tool_rounds, emit=emit, complete_fn=_fc,
-                                    max_out=max_out, tool_mode=_mode0,
-                                    model=_model0, compat=_compat0)
-                _lr = _lp.run(prompt)
-                _ans = str(_lr.get("answer") or "")
-                if emit:
-                    emit("author_tools", {"path": path, "rounds": _lr.get("rounds"),
-                                          "tools": len(_lr.get("tool_calls") or []),
-                                          "denied": len(_lr.get("denied") or [])})
-                _tool_fin = str(_lr.get("finish_reason") or "")
-                r = {"usage": _usage, "by": "", "answer": _ans,
-                     # 2026-11-09：工具循环的 finish_reason 也要传下去（截断判定的硬信号）
-                     "finish_reason": _tool_fin}
-            except Exception as exc:                        # noqa: BLE001
-                if emit:
-                    emit("notice", {"message": f"写码工具循环跳过：{type(exc).__name__}"})
-                _ans = ""
-        if not _ans and not _remote_failed[0]:
-            r = remote.complete(prompt, task_id=task_id or "bodies", node_id=f"bodies:{path}",
-                                workspace=str(ws), emit=emit, step_index=step_index,
-                                json_mode=False, max_out=max_out)
-            if not r.get("ok"):
-                # 2026-11-09：断网要和"远端答错"分开标记。
-                # 断网不是模型能力问题 —— 记成"模型不会写"就会误导后续决策
-                # （换模型/加轮次这类无效动作）。network_unreachable=True 时，
-                # 上层知道这次失败与代码质量无关，可以等网络恢复再来。
-                _err = str(r.get("error") or "")
-                _net = remote.is_network_error(_err)
-                return {"ok": False,
-                        "reason": (f"远端网络不可达（等网络恢复后可重试）：{_err}" if _net
-                                   else f"远端调用失败：{_err}")[:200],
-                        "network_unreachable": _net,
-                        "attempt": attempt, "system_issues": issues}
-            _ans = r.get("answer") or ""
-            _usage = r.get("usage") or {}
-        elif _remote_failed[0]:
-            # 2026-11-09：把远端的**原始原因**带出去。
-            # 原来只写"远端调用失败（工具循环已试过）" —— 401 key 失效 / 402 欠费 /
-            # 网络不通 / 被限流 全被抹平成同一句话，人和报告都看不出该做什么。
-            _why = _remote_err[0] or "（远端没给出原因）"
-            # 2026-11-10 修复：`_remote_mod` 从未导入 → 远端调用一失败就 NameError
-            # 崩溃，把真实错误（401/402/限流）掩盖成崩溃现场（check_budget 实锤）。
-            from . import remote as _remote_mod
-            return {"ok": False,
-                    "reason": f"远端调用失败：{_why}"[:300],
-                    "remote_error": _why,
-                    "remote_fatal": bool(_remote_mod.is_fatal_remote_error(_why)),
-                    "attempt": attempt, "system_issues": issues}
-        _u = r.get("usage") or {}
-        _used = max(0, int(_u.get("completion_tokens") or 0)
-                    - int(_u.get("reasoning_tokens") or 0))          # 只看正文
-        # 2026-11-09 修：截断判定改用**硬信号** finish_reason=='length'。
-        # 原来用 `_used >= max_out*0.98` 去猜 —— 而 max_out 曾被按任务量算成 3000/1200，
-        # 于是远端正常写 3000 token 正文就被误判成"被配额截断" → 放大重试 → 白烧一轮钱
-        # → 下一轮同一份失败证据 → heal_stop。实测本轮真实夜班：
-        # `output_budget max_out=3000` 紧接 `heal_stop（失败证据与上一轮完全相同）`。
-        # 现在 max_out 恒为模型物理上限（tokens.output_budget 不再按任务量掐），
-        # 数字猜测这条路已经没意义；finish_reason 是远端自己说的，够硬。
-        _fin = str(r.get("finish_reason") or "")
-        _truncated = (_fin == "length") or (_used >= max(1, int(max_out * 0.98)))
-        if _truncated and _grew[0] < 2:
-            _grew[0] += 1
-            _old = max_out
-            max_out = min(384000, max(max_out * 4, REMOTE_OUT_FLOOR))
-            if emit:
-                emit("output_budget", {"path": path, "max_out": max_out, "grew_from": _old,
-                                       "finish_reason": _fin, "content_tokens": _used,
-                                       "why": "上一版输出顶到配额上限，判为截断而非能力问题"})
-            last = (f"上一版输出被截断（正文 {_used} token，finish_reason={_fin or 'n/a'}）。"
-                    "请**完整**输出每个函数体，不要省略、不要用「...」代替。")
-            continue
-        _ans = r.get("answer") or ""
-        data = _parse_json(_ans) or {}
-        bodies, helpers = parse_fenced_bodies(_ans)
-        if not bodies:                       # 回退：老格式（模型仍给了 JSON）
-            bodies = (data or {}).get("bodies") or {}
-        if not helpers:
-            helpers = (data or {}).get("helpers") or {}
-        issues += [x for x in ((data or {}).get("system_issues") or []) if isinstance(x, dict)]
-        delegated = (data or {}).get("delegate") or []
-        if not isinstance(bodies, dict) or not bodies:
-            last = '没有给出 {"bodies":{...}}'
-            continue
-        # 只接受骨架里有的函数名（防止它自造名字）
-        bodies = {k: v for k, v in bodies.items() if k in names}
-        base = existing if only else ""
-        # **关键**：只要文件已经存在，就必须"在现有文件上只替换本轮目标函数"。
-        # 踩过的坑：only 为空（=本轮要重写全部）时会走 render_skeleton（所有函数都是桩），
-        # 于是模型**没返回的那些函数**就被擦成 NotImplementedError → 已验证的函数被弄坏 →
-        # 回归回滚 → 无限重写。所以这里永远合并到现有文件，只有文件本来不存在才用全新骨架。
-        targets = only or names
-        if existing.strip():
-            # 局部重写：只替换 targets；模型少给的函数体**还原成原实现**（绝不擦成桩）
-            code, missing = rebuild_partial(existing, funcs, targets, bodies, helpers)
-        else:
-            code, missing = apply_bodies(render_skeleton(want_funcs, existing_src=existing),
-                                         bodies, helpers, stub_missing=True)
-        ok_syntax, why = _compile_ok(code)
-        if not ok_syntax:
-            _failed_src[0] = code                # 这份没写盘，诊断时要把上下文带给远端
-            # 先定位是**哪一个函数体**写坏的（窄证据）；下一轮只让它重写那一个
-            blame = _blame_body(want_funcs, bodies)
-            last = f"填进骨架后解析不了：{why}"
-            if blame:
-                last += "（问题函数：" + "；".join(blame[:3]) + "）"
-                only = [b.split(":")[0] for b in blame]
-            continue
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(code, encoding="utf-8")
-        code = _fix_imports_after_write(ws, p, emit, "bodies")
-        # §20.4 落点 3：把回复里的产物文件块写到声明的路径（模板/静态资源）。
-        # 缺了不在这里拦 —— 判据（artifact_exists）会红，反馈自动带着"文件不存在"。
-        if getattr(contract, "artifacts", None):
-            write_artifacts(ws, _ans, contract.artifacts, emit, "bodies")
-        if delegated and local_model:
-            try:
-                _delegate.run(ws, path, delegated, contract, local_model, emit=emit)
-            except Exception:                            # noqa: BLE001
-                pass
-        verdict = _verify(ws, {**contracts_all, path: contract} if contract is not None
-                          else contracts_all, scope=[path])
-        if verdict["ok"]:
-            return {"ok": True, "applied": [path], "attempt": attempt, "bodies": sorted(bodies),
-                    "by": r.get("by") or "", "system_issues": issues,
-                    "usage": r.get("usage") or {}}
-        last = _maybe_diagnose(verdict["feedback"])
-        # 刚落盘的那一版就是被判红的版本 → 下一轮必须重新读盘（见循环顶部）
-        _need_refresh[0] = True
-        # **写不出来**的识别：同一份失败证据连续出现 = 远端在同一个地方反复撞墙
-        # （实测 2026-11-09：app/services/topics.py 连续 4 轮 bodies_feedback）。
-        # 这种情况下**不要再原样重试**：换路 —— 明确要求它先用工具查证真实代码/契约，
-        # 并且只改被点名的函数。机制问题（判据矛盾/上下文不足）不该被当成能力问题反复烧钱。
-        _ev_key = (last or "").strip()[:400]
-        if _ev_key and _ev_key == _prev_ev[0]:
-            _stuck[0] = True
-            if emit:
-                emit("stuck_same_evidence", {"path": path, "attempt": attempt,
-                                              "evidence": _ev_key[:160]})
-        _prev_ev[0] = _ev_key
-        failed = [n for n in names if n in (last or "")]
-        # 粒度阶梯（按证据自动选最细的一档）：
-        #   证据定位到行 → 行级补丁（只改那几行）
-        #   定位到函数   → 下一轮只重发那几个函数体
-        #   都不行       → 下一轮重发全部函数体
-        try:
-            from . import patch as _patch
-            if _patch.is_line_localized(last):
-                fix = _patch.request_line_fix(
-                    ws, path, last, step_index=step_index, task_id=task_id, emit=emit,
-                    verify=lambda: _verify(ws, {**contracts_all, path: contract}
-                                          if contract is not None else contracts_all,
-                                          scope=[path]))
-                if fix.get("ok"):
-                    return {"ok": True, "applied": [path], "attempt": attempt,
-                            "bodies": sorted(bodies), "by": fix.get("by") or "",
-                            "line_patch": fix.get("applied"), "system_issues": issues,
-                            "usage": fix.get("usage") or {}}
-                if emit:
-                    emit("patch_rejected", {"path": path,
-                                            "reason": str(fix.get("reason"))[:200]})
-        except Exception as exc:                         # noqa: BLE001
-            if emit:
-                emit("notice", {"message": f"行级修复跳过：{type(exc).__name__}"})
-        only = failed or only
-        if emit:
-            emit("bodies_feedback", {"path": path, "attempt": attempt,
-                                     "only": only, "evidence": (last or "")[:300]})
+    _av = locals()
+    _blk = author_bodies_body(**{k: _av[k] for k in ("_delegate", "_failed_src", "_file_block", "_grew", "_need_refresh", "_prev_ev", "_rtl", "_stuck", "_tool_fin", "attempt", "attempts", "contract", "contract_txt", "contracts_all", "ctx", "emit", "existing", "funcs", "issues", "k", "last", "local_model", "max_out", "model_plan", "n", "names", "only", "p", "path", "protocol", "remote", "skeleton", "step_index", "task_id", "tool_loop", "tool_rounds", "want_funcs", "workingset", "ws",) if k in _av})
+    issues = _blk["issues"]
+    last = _blk["last"]
+    if _blk.get("early") is not None:
+        return _blk["early"]
     # 保持下面这行 reason 的原样（台账按代码片段指纹登记，改包裹方式会让它失配）。
     _ret = {"ok": False, "reason": "只回函数体两次都未通过：" + (last or "")[:300],
             "attempt": attempts, "system_issues": issues}
@@ -1411,148 +1483,58 @@ def _ensure_packages(ws: Path, rel: str) -> list[str]:
     return made
 
 
-def author_module(ws: Path, path: str, contract, contracts_all: dict, model_plan: str = "",
-                  evidence: str = "", step_index: int = 0, task_id: str = "",
-                  emit=None, attempts: int = 3, max_out: int = 0,
-                  context_budget: int = 0, local_model: str = "",
-                  workingset: str = "", verify_fn=None,
-                  stop_on_repeat: bool = True,
-                  deadline: float | None = None,
-                  tool_loop: bool = True, tool_rounds: int = 3) -> dict:
-    """让远端把**整个文件**写出来：提炼上下文 → 一次生成 → 本地验收 → 窄证据重试。
+def author_module_body(*, _cur_txt=None,
+               _rtl=None,
+               _seen_evidence=None,
+               _tool_fin=None,
+               attempt=None,
+               attempts=None,
+               contract=None,
+               contracts_all=None,
+               deadline=None,
+               emit=None,
+               f=None,
+               grew=None,
+               issues=None,
+               last=None,
+               local_model=None,
+               max_out=None,
+               p=None,
+               path=None,
+               prompt=None,
+               read_ok=None,
+               remote=None,
+               step_index=None,
+               stop_on_repeat=None,
+               task_id=None,
+               timed_out=None,
+               tool_loop=None,
+               tool_rounds=None,
+               verify_fn=None,
+               ws=None) -> dict:
+    """（2026-12-03，I3 拆分）从 author_module 搬出的整块。
 
-    max_out=0（默认）→ 按"要写的文件多大"自动算输出配额（见 tokens.output_budget）。
-    attempts 是"自愈轮数"（造物模式默认 4，来自 policy.heal_attempts）；
-    stop_on_repeat=True 时，若新一轮的失败证据与已用过的完全相同就不发这次调用。
-    deadline 是本片的时间截止点（unix 秒）：单轮 4 次自愈每次可能耗两分钟，
-    只在外层 round 边界查时间会让 --slice-hours 形同虚设（实测 dev1106c）。
+    状态进出显式：需要的外部状态从参数进来，改动过的从返回值交回。
+    块内属于宿主循环的 break/continue 已改写为"交回状态"，
+    块内的提前 return 改为交回 early（调用方收到就收工）。**行为逐字不变**。
     """
-    # 进程级栈：一次设定，后续所有 `_stack()`（不带 ws 的几十处调用）都用它。
-    # 不设 = 恒落回 fastapi（Django 项目会补出 `router = APIRouter()` 之类）。
-    try:
-        from . import stack as _stk
-        _stk.activate(ws)
-    except Exception:                                    # noqa: BLE001
-        pass
-    from . import contextpack, protocol, remote, tools
-    from . import tokens as _tokens
 
-    p = tools.safe_path(ws, path)
-    if not max_out:
-        src = ""
-        try:
-            src = p.read_text(encoding="utf-8-sig", errors="replace") if p.exists() else ""
-        except OSError:
-            src = ""
-        raw = str(getattr(contract, "raw", "") or "")
-        # 基准取三者最大：现状源码 / 契约原文 / 现有骨架。
-        # 为什么不能只看源码：首次实现时盘上是"桩骨架"（~220 token），而写成的模块要
-        # ~700 token + JSON 包装 —— 按桩算出来的 1200 会把每一次输出都截断，
-        # 实测 10/11 次调用恰好停在 1200（= 被配额砍断，不是模型不会写）。
-        basis, want = "现状源码", src
-        for label, cand in (("契约文本", raw),):
-            if _tokens.estimate_tokens(cand) > _tokens.estimate_tokens(want):
-                basis, want = label, cand
-        stubby = not src.strip() or "raise NotImplementedError" in src
-        # 2026-11-09 修：原来这里写 `floor=3000 if stubby else 1200` ——
-        # **绕过了 REMOTE_OUT_FLOOR**。函数体路径早就改用 REMOTE_OUT_FLOOR(=4000)，
-        # 整文件路径漏了，于是整文件写作又一次被掐到 1200/3000。
-        # 实测证据（本轮真实夜班）：`output_budget max_out=3000`，远端写不完 →
-        # 判据红 → 下一轮同一失败证据 → `heal_stop（无新信息）` → 白烧一轮钱。
-        # 这正是"掐小 = 把机制问题记成模型能力问题"，按铁律必须放开。
-        max_out = _tokens.output_budget(want, factor=2.0 if stubby else 1.5,
-                                        floor=REMOTE_OUT_FLOOR)
-        if emit:
-            emit("output_budget", {"path": path, "max_out": max_out,
-                                   "est_tokens": _tokens.estimate_tokens(want),
-                                   "basis": basis, "from_stub": stubby})
-    else:
-        stubby = False
-    focus = tuple(f.name for f in (getattr(contract, "funcs", None) or []))
-    from . import layout as _layout
-    ctx = contextpack.pack(ws, contracts_all, paths=sorted(contracts_all),
-                           focus=focus, budget_chars=context_budget, evidence=evidence)
-    # 把提炼结果切成稳定/易变两块：契约+签名表稳定（可命中缓存），焦点源码+证据易变
-    head, _, tail = ctx.partition("# 焦点符号完整源码")
-    # 项目宪法：目录/命名/分层/错误/测试/铁律 —— 最稳定的前缀（吃缓存），放最前。
-    try:
-        from . import constitution as _const
-        _const_prefix = _const.prefix(Path(ws))
-        if _const_prefix:
-            head = _const_prefix + "\n\n" + head
-    except Exception:                            # noqa: BLE001
-        pass
-    # §13.4 第 5 步：把跨轮记忆前置进稳定前缀（命中缓存、让远端越用越强）
-    try:
-        from . import memory as _mem
-        _mem_prefix = _mem.MemoryStore(Path(ws)).render_prefix()
-        if _mem_prefix:
-            head = _mem_prefix + "\n\n" + head
-    except Exception:                            # noqa: BLE001
-        pass
-    chunks = [
-        _layout.Chunk("a_stable_context", head, True),
-        _layout.Chunk("z_focus_and_evidence",
-                      ("# 焦点符号完整源码" + tail) if tail else "", False),
-    ]
-    ctx = _layout.render(chunks)
-    if emit:
-        emit("context_layout", _layout.audit(chunks))
-    # §8.5 读取策略 + 写前必读门禁：**没给过全文，就不许整篇重写**。
-    # 旧行为是"文件超过 12000 字符就静默不注入"，模型照样整篇重写 —— 等于蒙着眼睛改，
-    # 改坏已验收函数是必然结果。现在读取档位由 `core/readplan.py` 决定，并且把
-    # "看没看过全文"变成显式状态：超长只给头尾，同时**禁止**整篇重写（只收补丁）。
-    from . import readplan as _rp
-    READ_CHARS = REMOTE_CTX_CHARS
-    _cur_txt = ""
-    try:
-        _cur = Path(ws) / path
-        if _cur.is_file():
-            _cur_txt = _cur.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        _cur_txt = ""
-    _rplan = _rp.plan("edit_existing" if _cur_txt.strip() else "new_module", target=path)
-    _got = _rp.collect(ws, _rplan, budget_chars=READ_CHARS)
-    if _got.get("text"):
-        ctx += "\n\n" + _got["text"]
-    read_ok = True if not _cur_txt.strip() else bool(_got.get("full"))
-    if emit:
-        emit("read_gate", {"path": path, "chars": len(_cur_txt), "read_ok": read_ok,
-                           "mode": "full" if read_ok else "head_tail",
-                           "tiers": _rplan["tiers"]})
-    req_block = ("【实现方案（必须照它做）】\n" + _tokens.cut(model_plan.strip(), REMOTE_TEXT_CHARS)) if model_plan else ""
-    if workingset:
-        req_block = (req_block + "\n\n" + workingset).strip()
-    prompt = AUTHOR_PROMPT.format(protocol=protocol.render("files"), context=ctx,
-                                  requirements=req_block,
-                                  limits=_quality_limits_text(ws))
-    # §20.4 落点 3：契约声明了产物文件 → 提示词带上清单与交回格式
-    _arts_m = list(getattr(contract, "artifacts", None) or [])
-    if _arts_m:
-        try:
-            from . import contract as _cm_am
-            prompt += "\n\n" + _cm_am.artifacts_prompt(_arts_m)
-        except Exception:                                # noqa: BLE001
-            pass
-    # §13.4 第 3 步：开启工具循环时，把只读工具说明追加给远端（它可发 <tool> 调用）
-    if tool_loop:
-        try:
-            from . import remotetools as _rtl
-            # read_ok=True 表示目标文件**全文已注入**（read_gate 拿全了）——
-            # 这时额外告诉它"别再调工具重读同一份内容"：实测每一轮工具调用
-            # 都是一次带完整上下文的付费请求，白读一遍等于把调用量放大 3~4 倍。
-            prompt = prompt + "\n\n" + _rtl.tool_loop_guide(context_complete=bool(read_ok))
-        except Exception:                        # noqa: BLE001
-            pass
-    last = evidence
-    issues: list[dict] = []
-    _seen_evidence: set[str] = set()                # 已用过的失败证据（防止同证据反复刺激）
-    grew = 0                                        # 因为"被截断"而放大配额的次数（最多 2 次）
-    _tool_fin = ""                                # 2026-11-09：工具循环的 finish_reason（截断判定硬信号）
-    # 配额放大跨调用要**记住**：以前每次调 author_module 都从 3000 重算，于是同一个模块
-    # 每轮都先被截断一次、白烧一次调用（实测 search-index 连输三次）。放大值通过返回值
-    # max_out 交给调用方保存（见 company._author_round 的 rec["max_out"]）。
-    timed_out = False
+    def _state() -> dict:
+        """交回本块改过的状态（键名即变量名）。"""
+        return {
+        "issues": issues,
+        "last": last,
+        "max_out": max_out,
+        "timed_out": timed_out,
+        }
+
+    def _stop(res) -> dict:
+        """提前收工：交回结果与当前状态。"""
+        _s = _state()
+        _s["early"] = res
+        return _s
+
+    # 块内新建、之后才被读到的变量：先给 None，某条路径没赋值时交回 None
     for attempt in range(1, max(1, attempts) + 1):
         # 时间闸门必须落在自愈循环**内部**：只在外层 round 边界查时间的话，
         # 单轮 4 次自愈 × 每次约两分钟（委托本地 7B）就能把 3 分钟的限时实验
@@ -1612,15 +1594,15 @@ def author_module(ws: Path, path: str, contract, contracts_all: dict, model_plan
                         if not rr.get("ok"):
                             _remote_failed[0] = True
                             _remote_err[0] = str(rr.get("error") or "")[:200]
-                        return {"answer": rr.get("answer") or "",
+                        return _stop({"answer": rr.get("answer") or "",
                                 "tool_calls": list(rr.get("tool_calls") or []),
                                 "message": rr.get("message") or {},
                                 # 2026-11-09：finish_reason 必须透传（截断判定的硬信号）
                                 "finish_reason": str(rr.get("finish_reason") or ""),
                                 # 2026-11-10：error 也要透传（判"模型不支持 tools"→换通路）
-                                "error": str(rr.get("error") or "")[:300]}
-                    return {"answer": "", "tool_calls": [], "message": {},
-                            "finish_reason": "", "error": ""}
+                                "error": str(rr.get("error") or "")[:300]})
+                    return _stop({"answer": "", "tool_calls": [], "message": {},
+                            "finish_reason": "", "error": ""})
 
                 from . import capability as _cap1
                 _mode1, _model1, _compat1 = _cap1.current_tool_mode()
@@ -1645,11 +1627,11 @@ def author_module(ws: Path, path: str, contract, contracts_all: dict, model_plan
             if not r.get("ok"):
                 _err = str(r.get("error") or "")
                 _net = remote.is_network_error(_err)
-                return {"ok": False,
+                return _stop({"ok": False,
                         "reason": (f"远端网络不可达（等网络恢复后可重试）：{_err}" if _net
                                    else f"远端调用失败：{_err}")[:200],
                         "network_unreachable": _net,
-                        "by": "", "attempt": attempt, "system_issues": issues, "max_out": max_out}
+                        "by": "", "attempt": attempt, "system_issues": issues, "max_out": max_out})
             _ans = r.get("answer") or ""
             _usage = r.get("usage") or {}
         elif _remote_failed[0]:
@@ -1658,13 +1640,13 @@ def author_module(ws: Path, path: str, contract, contracts_all: dict, model_plan
             # 函数体路径早就有，缺了它 company 层就分不清"断网"和"远端答错"，
             # 于是网络一抖就把每个模块都判一次失败、整轮 0 产出。
             _net = remote.is_network_error(_why)
-            return {"ok": False,
+            return _stop({"ok": False,
                     "reason": (f"远端网络不可达（等网络恢复后可重试）：{_why}" if _net
                                else f"远端调用失败：{_why}")[:300],
                     "network_unreachable": _net,
                     "remote_error": _why,
                     "remote_fatal": bool(remote.is_fatal_remote_error(_why)),
-                    "by": "", "attempt": attempt, "system_issues": issues, "max_out": max_out}
+                    "by": "", "attempt": attempt, "system_issues": issues, "max_out": max_out})
         r = {"answer": _ans, "usage": _usage, "ok": True, "by": "",
              # 2026-11-09：工具循环的 finish_reason 也要传下去（截断判定的硬信号）
              "finish_reason": _tool_fin}
@@ -1834,10 +1816,10 @@ def author_module(ws: Path, path: str, contract, contracts_all: dict, model_plan
                    else _verify(ws, {**contracts_all, path: contract} if contract is not None
                                 else contracts_all, scope=[path]))
         if verdict["ok"]:
-            return {"ok": True, "applied": [path], "files": [f["path"] for f in files],
+            return _stop({"ok": True, "applied": [path], "files": [f["path"] for f in files],
                     "by": r.get("by") or "", "attempt": attempt, "reason": "",
                     "usage": r.get("usage") or {}, "system_issues": issues,
-                    "delegate": deleg_report, "max_out": max_out}
+                    "delegate": deleg_report, "max_out": max_out})
         bounce = ""
         if deleg_report["failed"]:
             bounce = ("\n【委托给本地模型的这几项没通过，请你自己写】\n" + "\n".join(
@@ -1846,6 +1828,162 @@ def author_module(ws: Path, path: str, contract, contracts_all: dict, model_plan
         if emit:
             emit("author_feedback", {"path": path, "attempt": attempt,
                                      "evidence": (last or "")[:400]})
+
+    _s = _state()
+    _s["early"] = None
+    return _s
+
+
+def author_module(ws: Path, path: str, contract, contracts_all: dict, model_plan: str = "",
+                  evidence: str = "", step_index: int = 0, task_id: str = "",
+                  emit=None, attempts: int = 3, max_out: int = 0,
+                  context_budget: int = 0, local_model: str = "",
+                  workingset: str = "", verify_fn=None,
+                  stop_on_repeat: bool = True,
+                  deadline: float | None = None,
+                  tool_loop: bool = True, tool_rounds: int = 3) -> dict:
+    """让远端把**整个文件**写出来：提炼上下文 → 一次生成 → 本地验收 → 窄证据重试。
+
+    max_out=0（默认）→ 按"要写的文件多大"自动算输出配额（见 tokens.output_budget）。
+    attempts 是"自愈轮数"（造物模式默认 4，来自 policy.heal_attempts）；
+    stop_on_repeat=True 时，若新一轮的失败证据与已用过的完全相同就不发这次调用。
+    deadline 是本片的时间截止点（unix 秒）：单轮 4 次自愈每次可能耗两分钟，
+    只在外层 round 边界查时间会让 --slice-hours 形同虚设（实测 dev1106c）。
+    """
+    # 进程级栈：一次设定，后续所有 `_stack()`（不带 ws 的几十处调用）都用它。
+    # 不设 = 恒落回 fastapi（Django 项目会补出 `router = APIRouter()` 之类）。
+    try:
+        from . import stack as _stk
+        _stk.activate(ws)
+    except Exception:                                    # noqa: BLE001
+        pass
+    from . import contextpack, protocol, remote, tools
+    from . import tokens as _tokens
+
+    p = tools.safe_path(ws, path)
+    if not max_out:
+        src = ""
+        try:
+            src = p.read_text(encoding="utf-8-sig", errors="replace") if p.exists() else ""
+        except OSError:
+            src = ""
+        raw = str(getattr(contract, "raw", "") or "")
+        # 基准取三者最大：现状源码 / 契约原文 / 现有骨架。
+        # 为什么不能只看源码：首次实现时盘上是"桩骨架"（~220 token），而写成的模块要
+        # ~700 token + JSON 包装 —— 按桩算出来的 1200 会把每一次输出都截断，
+        # 实测 10/11 次调用恰好停在 1200（= 被配额砍断，不是模型不会写）。
+        basis, want = "现状源码", src
+        for label, cand in (("契约文本", raw),):
+            if _tokens.estimate_tokens(cand) > _tokens.estimate_tokens(want):
+                basis, want = label, cand
+        stubby = not src.strip() or "raise NotImplementedError" in src
+        # 2026-11-09 修：原来这里写 `floor=3000 if stubby else 1200` ——
+        # **绕过了 REMOTE_OUT_FLOOR**。函数体路径早就改用 REMOTE_OUT_FLOOR(=4000)，
+        # 整文件路径漏了，于是整文件写作又一次被掐到 1200/3000。
+        # 实测证据（本轮真实夜班）：`output_budget max_out=3000`，远端写不完 →
+        # 判据红 → 下一轮同一失败证据 → `heal_stop（无新信息）` → 白烧一轮钱。
+        # 这正是"掐小 = 把机制问题记成模型能力问题"，按铁律必须放开。
+        max_out = _tokens.output_budget(want, factor=2.0 if stubby else 1.5,
+                                        floor=REMOTE_OUT_FLOOR)
+        if emit:
+            emit("output_budget", {"path": path, "max_out": max_out,
+                                   "est_tokens": _tokens.estimate_tokens(want),
+                                   "basis": basis, "from_stub": stubby})
+    else:
+        stubby = False
+    focus = tuple(f.name for f in (getattr(contract, "funcs", None) or []))
+    from . import layout as _layout
+    ctx = contextpack.pack(ws, contracts_all, paths=sorted(contracts_all),
+                           focus=focus, budget_chars=context_budget, evidence=evidence)
+    # 把提炼结果切成稳定/易变两块：契约+签名表稳定（可命中缓存），焦点源码+证据易变
+    head, _, tail = ctx.partition("# 焦点符号完整源码")
+    # 项目宪法：目录/命名/分层/错误/测试/铁律 —— 最稳定的前缀（吃缓存），放最前。
+    try:
+        from . import constitution as _const
+        _const_prefix = _const.prefix(Path(ws))
+        if _const_prefix:
+            head = _const_prefix + "\n\n" + head
+    except Exception:                            # noqa: BLE001
+        pass
+    # §13.4 第 5 步：把跨轮记忆前置进稳定前缀（命中缓存、让远端越用越强）
+    try:
+        from . import memory as _mem
+        _mem_prefix = _mem.MemoryStore(Path(ws)).render_prefix()
+        if _mem_prefix:
+            head = _mem_prefix + "\n\n" + head
+    except Exception:                            # noqa: BLE001
+        pass
+    chunks = [
+        _layout.Chunk("a_stable_context", head, True),
+        _layout.Chunk("z_focus_and_evidence",
+                      ("# 焦点符号完整源码" + tail) if tail else "", False),
+    ]
+    ctx = _layout.render(chunks)
+    if emit:
+        emit("context_layout", _layout.audit(chunks))
+    # §8.5 读取策略 + 写前必读门禁：**没给过全文，就不许整篇重写**。
+    # 旧行为是"文件超过 12000 字符就静默不注入"，模型照样整篇重写 —— 等于蒙着眼睛改，
+    # 改坏已验收函数是必然结果。现在读取档位由 `core/readplan.py` 决定，并且把
+    # "看没看过全文"变成显式状态：超长只给头尾，同时**禁止**整篇重写（只收补丁）。
+    from . import readplan as _rp
+    READ_CHARS = REMOTE_CTX_CHARS
+    _cur_txt = ""
+    try:
+        _cur = Path(ws) / path
+        if _cur.is_file():
+            _cur_txt = _cur.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        _cur_txt = ""
+    _rplan = _rp.plan("edit_existing" if _cur_txt.strip() else "new_module", target=path)
+    _got = _rp.collect(ws, _rplan, budget_chars=READ_CHARS)
+    if _got.get("text"):
+        ctx += "\n\n" + _got["text"]
+    read_ok = True if not _cur_txt.strip() else bool(_got.get("full"))
+    if emit:
+        emit("read_gate", {"path": path, "chars": len(_cur_txt), "read_ok": read_ok,
+                           "mode": "full" if read_ok else "head_tail",
+                           "tiers": _rplan["tiers"]})
+    req_block = ("【实现方案（必须照它做）】\n" + _tokens.cut(model_plan.strip(), REMOTE_TEXT_CHARS)) if model_plan else ""
+    if workingset:
+        req_block = (req_block + "\n\n" + workingset).strip()
+    prompt = AUTHOR_PROMPT.format(protocol=protocol.render("files"), context=ctx,
+                                  requirements=req_block,
+                                  limits=_quality_limits_text(ws))
+    # §20.4 落点 3：契约声明了产物文件 → 提示词带上清单与交回格式
+    _arts_m = list(getattr(contract, "artifacts", None) or [])
+    if _arts_m:
+        try:
+            from . import contract as _cm_am
+            prompt += "\n\n" + _cm_am.artifacts_prompt(_arts_m)
+        except Exception:                                # noqa: BLE001
+            pass
+    # §13.4 第 3 步：开启工具循环时，把只读工具说明追加给远端（它可发 <tool> 调用）
+    if tool_loop:
+        try:
+            from . import remotetools as _rtl
+            # read_ok=True 表示目标文件**全文已注入**（read_gate 拿全了）——
+            # 这时额外告诉它"别再调工具重读同一份内容"：实测每一轮工具调用
+            # 都是一次带完整上下文的付费请求，白读一遍等于把调用量放大 3~4 倍。
+            prompt = prompt + "\n\n" + _rtl.tool_loop_guide(context_complete=bool(read_ok))
+        except Exception:                        # noqa: BLE001
+            pass
+    last = evidence
+    issues: list[dict] = []
+    _seen_evidence: set[str] = set()                # 已用过的失败证据（防止同证据反复刺激）
+    grew = 0                                        # 因为"被截断"而放大配额的次数（最多 2 次）
+    _tool_fin = ""                                # 2026-11-09：工具循环的 finish_reason（截断判定硬信号）
+    # 配额放大跨调用要**记住**：以前每次调 author_module 都从 3000 重算，于是同一个模块
+    # 每轮都先被截断一次、白烧一次调用（实测 search-index 连输三次）。放大值通过返回值
+    # max_out 交给调用方保存（见 company._author_round 的 rec["max_out"]）。
+    timed_out = False
+    _av = locals()
+    _blk = author_module_body(**{k: _av[k] for k in ("_cur_txt", "_rtl", "_seen_evidence", "_tool_fin", "attempt", "attempts", "contract", "contracts_all", "deadline", "emit", "f", "grew", "issues", "last", "local_model", "max_out", "p", "path", "prompt", "read_ok", "remote", "step_index", "stop_on_repeat", "task_id", "timed_out", "tool_loop", "tool_rounds", "verify_fn", "ws",) if k in _av})
+    issues = _blk["issues"]
+    last = _blk["last"]
+    max_out = _blk["max_out"]
+    timed_out = _blk["timed_out"]
+    if _blk.get("early") is not None:
+        return _blk["early"]
     return {"ok": False, "reason": ("本片时间预算耗尽，停止自愈" if timed_out
                                     else "整文件模式两版都未通过：" + (last or "")[:300]),
             "by": "", "attempt": attempts, "feedback": last, "system_issues": issues,

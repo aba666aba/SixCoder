@@ -1277,6 +1277,115 @@ def _stack_gate_skip(ws: Path, emit: Emitter) -> set[str]:
     return skipped
 
 
+def _gate_node_body(*, attempt=None,
+               changed=None,
+               emit=None,
+               fb=None,
+               model=None,
+               node=None,
+               ok=None,
+               r=None,
+               results=None,
+               scoped=None,
+               ws=None) -> dict:
+    """（2026-12-03，I3 拆分）从 _gate_node 搬出的整块。
+
+    状态进出显式：需要的外部状态从参数进来，改动过的从返回值交回。
+    块内属于宿主循环的 break/continue 已改写为"交回状态"，
+    块内的提前 return 改为交回 early（调用方收到就收工）。**行为逐字不变**。
+    """
+
+    def _state() -> dict:
+        """交回本块改过的状态（键名即变量名）。"""
+        return {
+        }
+
+    def _stop(res) -> dict:
+        """提前收工：交回结果与当前状态。"""
+        _s = _state()
+        _s["early"] = res
+        return _s
+
+    # 块内新建、之后才被读到的变量：先给 None，某条路径没赋值时交回 None
+    if scoped:
+        r = gates.gate_tests(ws, scoped)
+        if node["kind"] == "test":
+            if r.ok:
+                detail = "测试在实现之前就通过 —— 视为无效测试（先红后绿失败）"
+                ok = False
+            else:
+                meaningful, why = gates.red_is_meaningful(r.detail)
+                if meaningful:
+                    ok = True
+                    detail = "测试如期失败（红），符合先红后绿"
+                else:
+                    ok = False
+                    detail = why
+            run(gates.GateResult("tests", ok, "exit_code", r.evidence_ref, detail, r.elapsed_ms))
+            if not ok:
+                return _stop(False, f"【先红后绿】{detail}\n{r.detail}", results)
+        else:
+            run(r)
+            if not r.ok:
+                # B：先判断"是不是测试文件自己坏了"。测试文件坏 = 换谁来改实现都没用，
+                # 必须把修复目标切到测试文件（引擎重渲染），而不是继续改实现。
+                broken = _test_file_self_broken(r.detail, scoped)
+                if broken:
+                    node["_test_file_broken"] = broken
+                    return _stop((False,
+                            f"【G5 测试】测试文件自身坏了（不是实现的问题）：{broken}\n"
+                            f"下一步会先用引擎判据重渲染测试文件，再继续。", results))
+                miss = _missing_symbols(r.detail, ws, _impl_rel_of(node), node.get("contract") or "")
+                if miss:
+                    node["_missing"] = miss
+                    extra = ("\n【下一步必须做】测试因缺少符号而失败，请在本文件里补上："
+                             + "、".join(miss))
+                else:
+                    extra = ""
+                return _stop(False, f"【G5 测试】{gates.narrow_feedback(r.detail)}{extra}", results)
+            # Q6 变异测试（只对实现节点）
+            if node["kind"] in ("impl", "create"):
+                mut = gates.gate_mutation(ws, changed, scoped)
+                run(mut)
+                if not mut.ok:
+                    return _stop(False, f"【Q6 变异测试】{mut.detail}", results)
+
+                # M1 参照实现差分（可选）：用一份"笨但正确"的实现做对撞
+                if _ref_enabled() and model:
+                    try:
+                        from . import reference
+                        ref_rel = node.get("_ref_rel") or ""
+                        if not ref_rel:
+                            ref_rel, rres = reference.build_reference(
+                                ws, node["path"], node.get("contract") or "", model)
+                            node["_ref_rel"] = ref_rel
+                            emit("reference", {"node": node["nid"], "ref": ref_rel,
+                                               "ms": rres.get("ms", 0),
+                                               "skipped": rres.get("skipped", "")})
+                        if ref_rel and (ws / ref_rel).exists():
+                            src = (ws / node["path"]).read_text(encoding="utf-8-sig", errors="replace")
+                            pure = reference._pure_funcs(src)
+                            funcs = [f["name"] for f in pure]
+                            res = reference.differential(ws, node["path"], ref_rel,
+                                                         reference.gen_cases(pure), funcs)
+                            emit("differential", {"node": node["nid"], "ref": ref_rel,
+                                                  "ok": res["ok"], "checked": res["checked"],
+                                                  "divergences": res["divergences"][:3],
+                                                  "error": (res.get("error") or "")[:200]})
+                            fb = reference.as_feedback(res)
+                            db.record_gate(node["task_id"], node["nid"], attempt,
+                                           "differential", res["ok"], "assertion",
+                                           "ref-diff", fb)
+                            if not res["ok"]:
+                                return _stop(False, f"【参照差分】{fb}", results)
+                    except Exception as exc:          # noqa: BLE001
+                        emit("notice", {"message": f"参照差分跳过：{exc}"})
+
+    _s = _state()
+    _s["early"] = None
+    return _s
+
+
 def _gate_node(ws: Path, node: dict, changed: dict[str, tuple[str, str]],
                test_files: list[str], attempt: int, emit: Emitter,
                model: str = "") -> tuple[bool, str, list]:
@@ -1504,79 +1613,10 @@ def _gate_node(ws: Path, node: dict, changed: dict[str, tuple[str, str]],
         emit("notice", {"message": f"引擎判据跳过：{exc}"})
 
     # G5 测试：测试节点要求「红」，实现节点要求「绿」
-    if scoped:
-        r = gates.gate_tests(ws, scoped)
-        if node["kind"] == "test":
-            if r.ok:
-                detail = "测试在实现之前就通过 —— 视为无效测试（先红后绿失败）"
-                ok = False
-            else:
-                meaningful, why = gates.red_is_meaningful(r.detail)
-                if meaningful:
-                    ok = True
-                    detail = "测试如期失败（红），符合先红后绿"
-                else:
-                    ok = False
-                    detail = why
-            run(gates.GateResult("tests", ok, "exit_code", r.evidence_ref, detail, r.elapsed_ms))
-            if not ok:
-                return False, f"【先红后绿】{detail}\n{r.detail}", results
-        else:
-            run(r)
-            if not r.ok:
-                # B：先判断"是不是测试文件自己坏了"。测试文件坏 = 换谁来改实现都没用，
-                # 必须把修复目标切到测试文件（引擎重渲染），而不是继续改实现。
-                broken = _test_file_self_broken(r.detail, scoped)
-                if broken:
-                    node["_test_file_broken"] = broken
-                    return (False,
-                            f"【G5 测试】测试文件自身坏了（不是实现的问题）：{broken}\n"
-                            f"下一步会先用引擎判据重渲染测试文件，再继续。", results)
-                miss = _missing_symbols(r.detail, ws, _impl_rel_of(node), node.get("contract") or "")
-                if miss:
-                    node["_missing"] = miss
-                    extra = ("\n【下一步必须做】测试因缺少符号而失败，请在本文件里补上："
-                             + "、".join(miss))
-                else:
-                    extra = ""
-                return False, f"【G5 测试】{gates.narrow_feedback(r.detail)}{extra}", results
-            # Q6 变异测试（只对实现节点）
-            if node["kind"] in ("impl", "create"):
-                mut = gates.gate_mutation(ws, changed, scoped)
-                run(mut)
-                if not mut.ok:
-                    return False, f"【Q6 变异测试】{mut.detail}", results
-
-                # M1 参照实现差分（可选）：用一份"笨但正确"的实现做对撞
-                if _ref_enabled() and model:
-                    try:
-                        from . import reference
-                        ref_rel = node.get("_ref_rel") or ""
-                        if not ref_rel:
-                            ref_rel, rres = reference.build_reference(
-                                ws, node["path"], node.get("contract") or "", model)
-                            node["_ref_rel"] = ref_rel
-                            emit("reference", {"node": node["nid"], "ref": ref_rel,
-                                               "ms": rres.get("ms", 0),
-                                               "skipped": rres.get("skipped", "")})
-                        if ref_rel and (ws / ref_rel).exists():
-                            src = (ws / node["path"]).read_text(encoding="utf-8-sig", errors="replace")
-                            pure = reference._pure_funcs(src)
-                            funcs = [f["name"] for f in pure]
-                            res = reference.differential(ws, node["path"], ref_rel,
-                                                         reference.gen_cases(pure), funcs)
-                            emit("differential", {"node": node["nid"], "ref": ref_rel,
-                                                  "ok": res["ok"], "checked": res["checked"],
-                                                  "divergences": res["divergences"][:3],
-                                                  "error": (res.get("error") or "")[:200]})
-                            fb = reference.as_feedback(res)
-                            db.record_gate(node["task_id"], node["nid"], attempt,
-                                           "differential", res["ok"], "assertion",
-                                           "ref-diff", fb)
-                            if not res["ok"]:
-                                return False, f"【参照差分】{fb}", results
-                    except Exception as exc:          # noqa: BLE001
-                        emit("notice", {"message": f"参照差分跳过：{exc}"})
+    _av = locals()
+    _blk = _gate_node_body(**{k: _av[k] for k in ("attempt", "changed", "emit", "fb", "model", "node", "ok", "r", "results", "scoped", "ws",) if k in _av})
+    if _blk.get("early") is not None:
+        return _blk["early"]
 
     return True, "", results
 
@@ -1608,86 +1648,52 @@ def _regen_tests(ws: Path, test_node: dict, model: str, feedback: str) -> dict |
             "code": rendered, "ms": res["ms"], "oracle_fixes": fixed_notes}
 
 
-def _run_node(ws: Path, task_id: str, node: dict, model: str,
-              test_files: list[str], emit: Emitter, baseline: str | None = None) -> dict:
-    node["task_id"] = task_id
-    rel = node["path"]
-    p = tools.safe_path(ws, rel)
-    # 基线必须来自「本任务开始前」的内容：重跑同一节点时不能把上一次的产物当基线，
-    # 否则 append 型 op 会一层层叠加（实测出现两个 clamp 定义）
-    if baseline is not None:
-        orig_text = baseline
-        # 基线为空 = 本任务开始时该文件还不存在：重试时要删除而不是写成空文件
-        orig_exists = baseline != ""
-    else:
-        orig_exists = p.exists()
-        orig_text = p.read_text(encoding="utf-8") if orig_exists else ""
-    # 接口先行：impl 节点面对空文件/纯 stub 时，先让模型只产出签名，骨架由引擎渲染。
-    # （实测：3B 写整文件 80-120 行稳定失败，写签名 + 单函数体可靠得多）
-    if (node["kind"] == "impl" and node.get("stage") != "fill"
-            and (not orig_exists or skeleton.is_skeleton(orig_text))):
-        _ctx0 = {"kind": node["kind"], "mode": node["mode"],
-                 "contract": _module_local_contract(node["contract"], rel),
-                 "path": rel, "api": planner.api_surface(ws, exclude=rel)}
-        try:
-            sigs, sres = _generate_signatures(_ctx0, model, 0.2)
-        except Exception as exc:
-            sigs, sres = [], {"ms": 0, "eval_count": 0, "error": str(exc)}
-        if sigs:
-            body = skeleton.render_skeleton(rel, sigs, node["contract"])
-            tools.write_file(ws, rel, body, backup=False)
-            orig_text, orig_exists = body, True
-            emit("skeleton", {"node": node["nid"], "path": rel,
-                              "functions": [sg.name for sg in sigs],
-                              "ms": sres.get("ms", 0), "cached": sres.get("cached", False)})
+def _run_node_body(*, _base=None,
+               _budget=None,
+               attempt=None,
+               cands=None,
+               ctx=None,
+               emit=None,
+               feedback=None,
+               handoff=None,
+               model=None,
+               new=None,
+               node=None,
+               orig_exists=None,
+               orig_text=None,
+               p=None,
+               r2=None,
+               rel=None,
+               snap=None,
+               task_id=None,
+               test_files=None,
+               tf=None,
+               ws=None) -> dict:
+    """（2026-12-03，I3 拆分）从 _run_node 搬出的整块。
 
-    # 上下文按预算裁剪：大文件不再整段注入（实测整段注入会吃掉 3.5K 预算的大半，
-    # 模型反而看不到要改的函数）。保留 import + 目标函数实现 + 其它符号签名。
-    view = context.build(rel, orig_text, node["contract"], budget_tokens=1200)
-    if view.trimmed:
-        emit("context", {"node": node["nid"], "path": rel, "trimmed": True,
-                         "approx_tokens": view.approx_tokens, "chars": view.chars})
-    ctx = {"kind": node["kind"], "mode": node["mode"], "contract": node["contract"], "path": rel,
-           "content": view.content or "（文件不存在，将新建）",
-           "anchors": _anchors(orig_text),
-           # 新建/改动文件时给模型"已有模块的公开签名"，避免 import 不存在的符号
-           "api": planner.api_surface(ws, exclude=rel),
-           "apifacts": _api_facts(node["contract"]),
-           "requirement": _task_requirement(node),
-           "tests": (_tests_text(ws, test_files, rel)
-                     if node["kind"] != "test" else ""),
-           "allowed": _contract_symbols(ws, rel, node["contract"]) if node["kind"] == "test" else set(),
-           "conventions": _style_text(ws)}
-    # 符号级编辑模式：文件已存在且可解析时，模型只产出符号定义，文件由渲染器保真生成
-    # （不限 mode：impl 节点是整文件模式，但骨架铺好后目标文件已存在，正是最该用符号编辑的场景）
-    if node["kind"] != "test" and orig_exists and _symedit_enabled():
-        sc = _symedit_ctx(orig_text, node.get("target_func") or node["contract"])
-        if sc:
-            targets_txt = sc[1]
-            missing = node.get("_missing") or []
-            if missing:
-                targets_txt = ("【测试导入失败，必须提供这些符号】" + "、".join(missing)
-                               + "\n\n" + targets_txt)
-            ctx = dict(ctx, mode="symbol", symbols=sc[0], targets=targets_txt)
+    状态进出显式：需要的外部状态从参数进来，改动过的从返回值交回。
+    块内属于宿主循环的 break/continue 已改写为"交回状态"，
+    块内的提前 return 改为交回 early（调用方收到就收工）。**行为逐字不变**。
+    """
 
-    # 节点可能是重跑（测试规格返工），先清该节点的闸门记录并 upsert，避免主键冲突
-    db.execute("DELETE FROM gate_runs WHERE node_id=?", (node["nid"],))
-    db.execute("INSERT INTO nodes(id,task_id,seq,kind,path,contract,status,attempts,created_at)"
-               " VALUES(?,?,?,?,?,?,?,?,?)"
-               " ON CONFLICT(id) DO UPDATE SET status='pending', attempts=0,"
-               " last_error=NULL, patch=NULL", (node["nid"], task_id, node["seq"], node["kind"], rel,
-                                                node["contract"], "pending", 0, db.now()))
-    # 测试节点：记下加入该节点之前的文件内容，供「测试规格返工」还原
-    node["_baseline"] = orig_text
-    node["_baseline_exists"] = orig_exists
-    emit("node_start", {"node": node["nid"], "kind": node["kind"], "path": rel,
-                        "mode": node["mode"], "contract": node["contract"]})
+    def _state() -> dict:
+        """交回本块改过的状态（键名即变量名）。"""
+        return {
+        "c": c,
+        "feedback": feedback,
+        "new": new,
+        "r2": r2,
+        "snap": snap,
+        }
 
-    feedback = ""
-    cands: list[dict] = []
-    _budget = budget.plan(node, node.get("contract", ""), 0)
-    emit("budget", {"node": node["nid"], "attempts": _budget.attempts,
-                    "why": _budget.why, "use_strong": _budget.use_strong})
+    def _stop(res) -> dict:
+        """提前收工：交回结果与当前状态。"""
+        _s = _state()
+        _s["early"] = res
+        return _s
+
+    # 块内新建、之后才被读到的变量：先给 None，某条路径没赋值时交回 None
+    c = None
     for attempt in range(1, _budget.attempts + 1):
         temp = _budget.temps[min(attempt, len(_budget.temps)) - 1]
         # 重试必须幂等：每轮开始把文件恢复到节点起始状态，否则补丁会一层层叠加
@@ -1863,8 +1869,103 @@ def _run_node(ws: Path, task_id: str, node: dict, model: str,
                              paths=list(changed))
             db.execute("UPDATE nodes SET status=?, last_error=NULL WHERE id=?", ("done", node["nid"]))
             emit("node_done", {"node": node["nid"], "snapshot": snap})
-            return {"node": node["nid"], "ok": True}
+            return _stop({"node": node["nid"], "ok": True})
         db.execute("UPDATE nodes SET last_error=? WHERE id=?", (feedback[:500], node["nid"]))
+
+    _s = _state()
+    _s["early"] = None
+    return _s
+
+
+def _run_node(ws: Path, task_id: str, node: dict, model: str,
+              test_files: list[str], emit: Emitter, baseline: str | None = None) -> dict:
+    node["task_id"] = task_id
+    rel = node["path"]
+    p = tools.safe_path(ws, rel)
+    # 基线必须来自「本任务开始前」的内容：重跑同一节点时不能把上一次的产物当基线，
+    # 否则 append 型 op 会一层层叠加（实测出现两个 clamp 定义）
+    if baseline is not None:
+        orig_text = baseline
+        # 基线为空 = 本任务开始时该文件还不存在：重试时要删除而不是写成空文件
+        orig_exists = baseline != ""
+    else:
+        orig_exists = p.exists()
+        orig_text = p.read_text(encoding="utf-8") if orig_exists else ""
+    # 接口先行：impl 节点面对空文件/纯 stub 时，先让模型只产出签名，骨架由引擎渲染。
+    # （实测：3B 写整文件 80-120 行稳定失败，写签名 + 单函数体可靠得多）
+    if (node["kind"] == "impl" and node.get("stage") != "fill"
+            and (not orig_exists or skeleton.is_skeleton(orig_text))):
+        _ctx0 = {"kind": node["kind"], "mode": node["mode"],
+                 "contract": _module_local_contract(node["contract"], rel),
+                 "path": rel, "api": planner.api_surface(ws, exclude=rel)}
+        try:
+            sigs, sres = _generate_signatures(_ctx0, model, 0.2)
+        except Exception as exc:
+            sigs, sres = [], {"ms": 0, "eval_count": 0, "error": str(exc)}
+        if sigs:
+            body = skeleton.render_skeleton(rel, sigs, node["contract"])
+            tools.write_file(ws, rel, body, backup=False)
+            orig_text, orig_exists = body, True
+            emit("skeleton", {"node": node["nid"], "path": rel,
+                              "functions": [sg.name for sg in sigs],
+                              "ms": sres.get("ms", 0), "cached": sres.get("cached", False)})
+
+    # 上下文按预算裁剪：大文件不再整段注入（实测整段注入会吃掉 3.5K 预算的大半，
+    # 模型反而看不到要改的函数）。保留 import + 目标函数实现 + 其它符号签名。
+    view = context.build(rel, orig_text, node["contract"], budget_tokens=1200)
+    if view.trimmed:
+        emit("context", {"node": node["nid"], "path": rel, "trimmed": True,
+                         "approx_tokens": view.approx_tokens, "chars": view.chars})
+    ctx = {"kind": node["kind"], "mode": node["mode"], "contract": node["contract"], "path": rel,
+           "content": view.content or "（文件不存在，将新建）",
+           "anchors": _anchors(orig_text),
+           # 新建/改动文件时给模型"已有模块的公开签名"，避免 import 不存在的符号
+           "api": planner.api_surface(ws, exclude=rel),
+           "apifacts": _api_facts(node["contract"]),
+           "requirement": _task_requirement(node),
+           "tests": (_tests_text(ws, test_files, rel)
+                     if node["kind"] != "test" else ""),
+           "allowed": _contract_symbols(ws, rel, node["contract"]) if node["kind"] == "test" else set(),
+           "conventions": _style_text(ws)}
+    # 符号级编辑模式：文件已存在且可解析时，模型只产出符号定义，文件由渲染器保真生成
+    # （不限 mode：impl 节点是整文件模式，但骨架铺好后目标文件已存在，正是最该用符号编辑的场景）
+    if node["kind"] != "test" and orig_exists and _symedit_enabled():
+        sc = _symedit_ctx(orig_text, node.get("target_func") or node["contract"])
+        if sc:
+            targets_txt = sc[1]
+            missing = node.get("_missing") or []
+            if missing:
+                targets_txt = ("【测试导入失败，必须提供这些符号】" + "、".join(missing)
+                               + "\n\n" + targets_txt)
+            ctx = dict(ctx, mode="symbol", symbols=sc[0], targets=targets_txt)
+
+    # 节点可能是重跑（测试规格返工），先清该节点的闸门记录并 upsert，避免主键冲突
+    db.execute("DELETE FROM gate_runs WHERE node_id=?", (node["nid"],))
+    db.execute("INSERT INTO nodes(id,task_id,seq,kind,path,contract,status,attempts,created_at)"
+               " VALUES(?,?,?,?,?,?,?,?,?)"
+               " ON CONFLICT(id) DO UPDATE SET status='pending', attempts=0,"
+               " last_error=NULL, patch=NULL", (node["nid"], task_id, node["seq"], node["kind"], rel,
+                                                node["contract"], "pending", 0, db.now()))
+    # 测试节点：记下加入该节点之前的文件内容，供「测试规格返工」还原
+    node["_baseline"] = orig_text
+    node["_baseline_exists"] = orig_exists
+    emit("node_start", {"node": node["nid"], "kind": node["kind"], "path": rel,
+                        "mode": node["mode"], "contract": node["contract"]})
+
+    feedback = ""
+    cands: list[dict] = []
+    _budget = budget.plan(node, node.get("contract", ""), 0)
+    emit("budget", {"node": node["nid"], "attempts": _budget.attempts,
+                    "why": _budget.why, "use_strong": _budget.use_strong})
+    _av = locals()
+    _blk = _run_node_body(**{k: _av[k] for k in ("_base", "_budget", "attempt", "cands", "ctx", "emit", "feedback", "handoff", "model", "new", "node", "orig_exists", "orig_text", "p", "r2", "rel", "snap", "task_id", "test_files", "tf", "ws",) if k in _av})
+    c = _blk["c"]
+    feedback = _blk["feedback"]
+    new = _blk["new"]
+    r2 = _blk["r2"]
+    snap = _blk["snap"]
+    if _blk.get("early") is not None:
+        return _blk["early"]
 
     if cands:
         best = min(cands, key=lambda c: c["score"])

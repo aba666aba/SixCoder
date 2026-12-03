@@ -246,75 +246,55 @@ def _dict_keys_in_text(text: str) -> set[str]:
     return out
 
 
-def inspect(ws: Path, contracts: dict[str, contract_mod.Contract],
-            specs: dict | None = None) -> dict:
-    """逐模块体检：符号状态 + 契约判据通过情况。
+def inspect_body(*, _achk=None,
+               _all_keys=None,
+               _d=None,
+               _eng_details=None,
+               _eng_missing=None,
+               _f=None,
+               _level=None,
+               _p=None,
+               _shared=None,
+               c=None,
+               chk=None,
+               contracts=None,
+               covers=None,
+               extra=None,
+               f=None,
+               nm=None,
+               p=None,
+               passed_n=None,
+               path=None,
+               specs=None,
+               state=None,
+               total_n=None,
+               ws=None,
+               x=None) -> dict:
+    """（2026-12-03，I3 拆分）从 inspect 搬出的整块。
 
-    specs: 可选 {path: oracle_spec} —— §13.4 第 2 步 oracle 升级的硬判据规格。
-    提供时，每个模块的验收会并入 oracle.evaluate 的计算校验/性质/复杂度/e2e/变异结果，
-    实测不达标的部分作为硬失败计入 fails（整模块判红）。
+    状态进出显式：需要的外部状态从参数进来，改动过的从返回值交回。
+    块内属于宿主循环的 break/continue 已改写为"交回状态"，
+    块内的提前 return 改为交回 early（调用方收到就收工）。**行为逐字不变**。
     """
 
-    state: dict = {}
-    # 工作区实测规模（oracle 升级的判据开关按级别走）
-    try:
-        from . import scale as _scale_i
-        _level = _scale_i.resolve("", Path(ws))["level"]
-    except Exception:                            # noqa: BLE001
-        _level = "S"
-    # 共享文件的示例（同一个 csv 先写后读）逐函数跑必然失败 → 逐函数时跳过，
-    # 由模块级 seq 判据按顺序覆盖（见 props.file_pipeline_checks）。
-    _shared = props.shared_artifact_exprs(contracts)
-    # 字段白名单必须是**全契约并集**：api.py 这类编排模块本身没有示例，只看自己
-    # 会把 student 的 bonus 判成"凭空造字段"（实测毕设双选系统 0/44 的主因之一）。
-    _all_keys: set[str] = set()
-    for _c in contracts.values():
-        try:
-            _all_keys |= _known_keys(_c)
-        except Exception:                                # noqa: BLE001
-            pass
-    try:
-        from . import project as _proj_k
-        _all_keys |= _proj_k.global_keys(contracts, _proj_k.load_map(ws))
-    except Exception:                                    # noqa: BLE001
-        pass
-    # §20.6 C 档：工程声明（数据/运行/质量层）是**全局**验收，只跑一次，不 import 被测模块。
-    # 契约没写新段 → parse_sections 返回 [] → 不调 run（零开销、零影响）。
-    _eng_text = "\n".join(dict.fromkeys(
-        str(getattr(_c, "full_text", "") or getattr(_c, "raw", "") or "")
-        for _c in contracts.values()))
-    _eng_specs = enterprise.parse_sections(_eng_text)
-    _eng_res = enterprise.run(ws, _eng_specs) if _eng_specs else {}
-    _eng_fails = _eng_res.get("fails") or []
-    _eng_missing = [str(f.get("path") or "") for f in _eng_fails]
-    _eng_details = [str(f.get("detail") or "") for f in _eng_fails
-                    if f.get("detail")][:4]
-    # §20.6 C 档落点 1（语言层）：契约里出现**非 Python 模块**时，真跑该语言的
-    # 测试套件/类型检查。这是全仓级判据，只跑一次，不 import 被测模块
-    # （props.RUNNER 对 lang_test/lang_typecheck 不触发 _load）。
-    # 没有非 .py 模块 → 一个字节都不多算（老行为零变化）。
-    _foreign_paths = [str(p) for p in contracts
-                      if str(p).lower().endswith(
-                          (".go", ".java", ".js", ".ts", ".cs", ".rs", ".kt",
-                           ".swift", ".php", ".rb", ".c", ".cpp", ".cc", ".hpp"))]
-    if _foreign_paths:
-        try:
-            from . import lang as _lang_mod
-            from . import langtest as _langtest
-            _flang = _lang_mod.detect("", _foreign_paths).get("lang") or "python"
-            _lchecks = _langtest.checks_for(ws, _flang)
-            if _lchecks:
-                _lres = props.run(ws, _foreign_paths[0], _lchecks, timeout=300)
-                for _lf in (_lres.get("fails") or []):
-                    _d = str(_lf.get("detail") or "")
-                    if _d and _d not in _eng_details and len(_eng_details) < 4:
-                        _eng_details.append(_d)
-                    _eng_missing.append(f"{_flang}:{_lf.get('kind')}")
-                passed_n += int(_lres.get("passed") or 0)
-                total_n += int(_lres.get("total") or 0)
-        except Exception:                                # noqa: BLE001
-            # 语言判据接不上不许拖垮 Python 主链路，但要留痕（下面 fails 会带）。
-            pass
+    def _state() -> dict:
+        """交回本块改过的状态（键名即变量名）。"""
+        return {
+        "c": c,
+        "covers": covers,
+        "f": f,
+        "p": p,
+        "path": path,
+        "x": x,
+        }
+
+    def _stop(res) -> dict:
+        """提前收工：交回结果与当前状态。"""
+        _s = _state()
+        _s["early"] = res
+        return _s
+
+    # 块内新建、之后才被读到的变量：先给 None，某条路径没赋值时交回 None
     for path, c in contracts.items():
         p = ws / path
         src = p.read_text(encoding="utf-8-sig", errors="replace") if p.exists() else ""
@@ -600,6 +580,91 @@ def inspect(ws: Path, contracts: dict[str, contract_mod.Contract],
                        "checks": {"passed": res.get("passed"), "total": res.get("total")},
                        "fails": [str(f.get("detail") if isinstance(f, dict) else f)
                                  for f in (res.get("fails") or [])][:4]}
+
+    _s = _state()
+    _s["early"] = None
+    return _s
+
+
+def inspect(ws: Path, contracts: dict[str, contract_mod.Contract],
+            specs: dict | None = None) -> dict:
+    """逐模块体检：符号状态 + 契约判据通过情况。
+
+    specs: 可选 {path: oracle_spec} —— §13.4 第 2 步 oracle 升级的硬判据规格。
+    提供时，每个模块的验收会并入 oracle.evaluate 的计算校验/性质/复杂度/e2e/变异结果，
+    实测不达标的部分作为硬失败计入 fails（整模块判红）。
+    """
+
+    state: dict = {}
+    # 工作区实测规模（oracle 升级的判据开关按级别走）
+    try:
+        from . import scale as _scale_i
+        _level = _scale_i.resolve("", Path(ws))["level"]
+    except Exception:                            # noqa: BLE001
+        _level = "S"
+    # 共享文件的示例（同一个 csv 先写后读）逐函数跑必然失败 → 逐函数时跳过，
+    # 由模块级 seq 判据按顺序覆盖（见 props.file_pipeline_checks）。
+    _shared = props.shared_artifact_exprs(contracts)
+    # 字段白名单必须是**全契约并集**：api.py 这类编排模块本身没有示例，只看自己
+    # 会把 student 的 bonus 判成"凭空造字段"（实测毕设双选系统 0/44 的主因之一）。
+    _all_keys: set[str] = set()
+    for _c in contracts.values():
+        try:
+            _all_keys |= _known_keys(_c)
+        except Exception:                                # noqa: BLE001
+            pass
+    try:
+        from . import project as _proj_k
+        _all_keys |= _proj_k.global_keys(contracts, _proj_k.load_map(ws))
+    except Exception:                                    # noqa: BLE001
+        pass
+    # §20.6 C 档：工程声明（数据/运行/质量层）是**全局**验收，只跑一次，不 import 被测模块。
+    # 契约没写新段 → parse_sections 返回 [] → 不调 run（零开销、零影响）。
+    _eng_text = "\n".join(dict.fromkeys(
+        str(getattr(_c, "full_text", "") or getattr(_c, "raw", "") or "")
+        for _c in contracts.values()))
+    _eng_specs = enterprise.parse_sections(_eng_text)
+    _eng_res = enterprise.run(ws, _eng_specs) if _eng_specs else {}
+    _eng_fails = _eng_res.get("fails") or []
+    _eng_missing = [str(f.get("path") or "") for f in _eng_fails]
+    _eng_details = [str(f.get("detail") or "") for f in _eng_fails
+                    if f.get("detail")][:4]
+    # §20.6 C 档落点 1（语言层）：契约里出现**非 Python 模块**时，真跑该语言的
+    # 测试套件/类型检查。这是全仓级判据，只跑一次，不 import 被测模块
+    # （props.RUNNER 对 lang_test/lang_typecheck 不触发 _load）。
+    # 没有非 .py 模块 → 一个字节都不多算（老行为零变化）。
+    _foreign_paths = [str(p) for p in contracts
+                      if str(p).lower().endswith(
+                          (".go", ".java", ".js", ".ts", ".cs", ".rs", ".kt",
+                           ".swift", ".php", ".rb", ".c", ".cpp", ".cc", ".hpp"))]
+    if _foreign_paths:
+        try:
+            from . import lang as _lang_mod
+            from . import langtest as _langtest
+            _flang = _lang_mod.detect("", _foreign_paths).get("lang") or "python"
+            _lchecks = _langtest.checks_for(ws, _flang)
+            if _lchecks:
+                _lres = props.run(ws, _foreign_paths[0], _lchecks, timeout=300)
+                for _lf in (_lres.get("fails") or []):
+                    _d = str(_lf.get("detail") or "")
+                    if _d and _d not in _eng_details and len(_eng_details) < 4:
+                        _eng_details.append(_d)
+                    _eng_missing.append(f"{_flang}:{_lf.get('kind')}")
+                passed_n += int(_lres.get("passed") or 0)
+                total_n += int(_lres.get("total") or 0)
+        except Exception:                                # noqa: BLE001
+            # 语言判据接不上不许拖垮 Python 主链路，但要留痕（下面 fails 会带）。
+            pass
+    _av = locals()
+    _blk = inspect_body(**{k: _av[k] for k in ("_achk", "_all_keys", "_d", "_eng_details", "_eng_missing", "_f", "_level", "_p", "_shared", "c", "chk", "contracts", "covers", "extra", "f", "nm", "p", "passed_n", "path", "specs", "state", "total_n", "ws", "x",) if k in _av})
+    c = _blk["c"]
+    covers = _blk["covers"]
+    f = _blk["f"]
+    p = _blk["p"]
+    path = _blk["path"]
+    x = _blk["x"]
+    if _blk.get("early") is not None:
+        return _blk["early"]
     # 跨文件同名函数语义重复（2026-11-08 run_student_da 实测：services 与 matching_core
     # 各一份 run_batch_endpoint、语义互斥——单文件 duplicates 闸门抓不到跨文件形态）。
     # fail 记到**涉及模块中第一个在契约里的**：随该模块验收一起派单修复。
