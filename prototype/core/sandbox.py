@@ -19,15 +19,20 @@ class SandboxError(Exception):
     pass
 
 
-# 允许调用的命令首词（工具链相关）
-ALLOW_HEADS = {"python", "py", "pytest", "git", "npm", "npx", "mvn", "mvnw",
-               "node", "docker", "java", "javac", "dir", "ls", "type", "echo", "cat"}
+# 允许调用的命令首词（工具链相关；2026-12-03 补 pip 与 go/cargo/dotnet/gcc —— 装依赖放开后，
+# pip 是刚需；lang.py 的 typecheck_cmd 覆盖 go/cargo/dotnet/gcc，run_bash 也要能跑它们）
+ALLOW_HEADS = {"python", "py", "pytest", "pip", "git", "npm", "npx", "mvn", "mvnw",
+               "node", "docker", "java", "javac", "go", "cargo", "dotnet", "gcc", "g++",
+               "dir", "ls", "type", "echo", "cat"}
 
-# 无论怎么组合都拒绝：网络、破坏、提权、包安装、git 危险子命令
+# 无论怎么组合都拒绝：网络外联下载、破坏、提权、卸依赖、git 危险子命令
+# 2026-12-03 放宽：pip/npm/yarn **装依赖**放开（项目初始化与修复刚需，
+# 原来连 `pip install -r requirements.txt` 都拒，能力声明没法落地）；
+# 卸依赖仍禁 —— 不可逆的破坏才是底线，装包不是。
 DENY_PATTERNS = [re.compile(p, re.IGNORECASE) for p in [
     r"\b(curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|ftp)\b",
     r"\b(ssh|scp|sftp|telnet|nc|ncat|netcat)\b",
-    r"\bpip\s+(install|uninstall)\b", r"\bnpm\s+(i|install|add)\b", r"\byarn\s+add\b",
+    r"\bpip\s+uninstall\b", r"\bnpm\s+uninstall\b", r"\byarn\s+remove\b",
     r"\b(choco|winget|scoop)\s+install\b",
     r"\b(rm|rmdir|rd|del)\b[^\n]*\b(-rf|/s|/q|/\-rf)\b",
     r"\bformat\b", r"\b(shutdown|reboot|restart-computer)\b",
